@@ -1,3 +1,16 @@
+# Release Notes — v3.2.2
+
+## Antigravity Context & Token Viewer v3.2.2
+
+### Highlights
+1. **修复超长单行（`> 64MiB`）流式截断导致的续段残片与增量锚点污染**
+   - 在 `meter-collector.js` 流式分块解析器中引入 `discardingOversizedLine` 状态位与零堆分配的 63 字节滚动尾窗（`oversizeTailBuf`）：当含多张高清截图 Base64 等超大单行跨过 `MAX_LINE_BUFFER_BYTES`（`64MiB`）上限时，无论是无 `\n` 的中间续段块还是包含 `\n` 的收尾块，均持续丢弃后续字节直至真实换行符 `0x0A` 才提交字节偏移，并用真实行尾 63 字节对齐 64 字节滚动锚点（`anchorBuf`），杜绝截断残片误作新行解析及下次增量续读锚点失配引发的全量重扫。
+
+2. **修复 `language_server` 瞬时繁忙 / RPC 超时或返回空数组写死模型归因缓存的数据污染**
+   - 区分“新会话确实 0 步”与“本地会话已有记录但 RPC 失败/返回空”：结合既有归因缓存、`transcript.jsonl` 有效步骤及宿主 `conversations/*.{db,pb}` 非空会话库综合判定——当本地会话非空而 `GetCascadeTrajectoryGeneratorMetadata` 超时报错或返回空列表时，绝不覆盖既有归因、绝不落盘空缓存条目，保留 `needsV3Rescan` 并跳过 15 秒内存缓存遮蔽以便下轮轮询自动自愈恢复；同时补齐宿主 `conversations/*.db` SQLite 会话后缀识别并隔离纯 `antigravity-cli` 会话免打无效 GUI RPC。
+
+---
+
 # Release Notes — v3.2.1
 
 ## Antigravity Context & Token Viewer v3.2.1

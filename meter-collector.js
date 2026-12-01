@@ -659,6 +659,7 @@ const MAX_LINE_BUFFER_BYTES = 64 * 1024 * 1024;
 const TRANSCRIPT_SKIP_DIRS = new Set(['steps', 'scratch', 'media', 'artifacts', 'node_modules', '.git', '__pycache__']);
 
 let testChunkSizeOverride = 0;
+let testMaxLineBytesOverride = 0;
 const indexStateByAgDir = new Map();
 const lastArchiveSigHashByPath = new Map();
 let cachedTokenHistoryEntry = null; // { home, at, hasModels, json, obj }
@@ -982,19 +983,59 @@ function packDailyMap(dailyByIdx) {
   return out;
 }
 
+function appendOversizeTail(state, slice) {
+  const n = slice.length;
+  if (n <= 0) return;
+  if (n >= 63) {
+    slice.copy(state.oversizeTailBuf, 0, n - 63, n);
+    state.oversizeTailLen = 63;
+  } else if (state.oversizeTailLen + n <= 63) {
+    slice.copy(state.oversizeTailBuf, state.oversizeTailLen, 0, n);
+    state.oversizeTailLen += n;
+  } else {
+    const keep = 63 - n;
+    state.oversizeTailBuf.copy(state.oversizeTailBuf, 0, state.oversizeTailLen - keep, state.oversizeTailLen);
+    slice.copy(state.oversizeTailBuf, keep, 0, n);
+    state.oversizeTailLen = 63;
+  }
+}
+
+function seedOversizeTailFromCarry(state, extraSlice) {
+  state.oversizeTailLen = 0;
+  const extraLen = extraSlice ? extraSlice.length : 0;
+  if (extraLen < 63 && state.carry.length > 0) {
+    const needFromCarry = 63 - extraLen;
+    let gathered = 0;
+    let startIdx = state.carry.length;
+    while (startIdx > 0 && gathered < needFromCarry) {
+      startIdx--;
+      gathered += state.carry[startIdx].length;
+    }
+    for (let i = startIdx; i < state.carry.length; i++) {
+      appendOversizeTail(state, state.carry[i]);
+    }
+  }
+  if (extraLen > 0) {
+    appendOversizeTail(state, extraSlice);
+  }
+}
+
 function feedChunkIntoParser(chunk, len, state, acc, indexObj) {
+  const maxLineBytes = testMaxLineBytesOverride > 0 ? testMaxLineBytesOverride : MAX_LINE_BUFFER_BYTES;
   let offset = 0;
   while (offset < len) {
     const nl = chunk.indexOf(0x0A, offset);
     if (nl === -1 || nl >= len) {
       const rem = chunk.subarray(offset, len);
-      if (state.droppingOversize) {
+      if (state.discardingOversizedLine) {
         state.oversizeBytes += rem.length;
-      } else if (state.carryLen + rem.length > MAX_LINE_BUFFER_BYTES) {
+        appendOversizeTail(state, rem);
+      } else if (state.carryLen + rem.length > maxLineBytes) {
+        seedOversizeTailFromCarry(state, rem);
         state.oversizeBytes = state.carryLen + rem.length;
         state.carry = [];
         state.carryLen = 0;
-        state.droppingOversize = true;
+        state.discardingOversizedLine = true;
       } else {
         state.carry.push(Buffer.from(rem));
         state.carryLen += rem.length;
@@ -1005,11 +1046,24 @@ function feedChunkIntoParser(chunk, len, state, acc, indexObj) {
     const lineBytesConsumed = (nl - offset) + 1;
     offset = nl + 1;
 
-    if (state.droppingOversize) {
-      state.droppingOversize = false;
+    if (state.discardingOversizedLine) {
+      appendOversizeTail(state, seg);
       state.committedBytes += state.oversizeBytes + lineBytesConsumed;
+      updateAnchorWindow(state, state.oversizeTailBuf.subarray(0, state.oversizeTailLen));
+      state.discardingOversizedLine = false;
       state.oversizeBytes = 0;
-      updateAnchorWindow(state, seg);
+      state.oversizeTailLen = 0;
+      continue;
+    }
+
+    if (state.carryLen + seg.length > maxLineBytes) {
+      seedOversizeTailFromCarry(state, seg);
+      state.committedBytes += state.carryLen + lineBytesConsumed;
+      updateAnchorWindow(state, state.oversizeTailBuf.subarray(0, state.oversizeTailLen));
+      state.carry = [];
+      state.carryLen = 0;
+      state.oversizeBytes = 0;
+      state.oversizeTailLen = 0;
       continue;
     }
 
@@ -1034,11 +1088,8 @@ function feedChunkIntoParser(chunk, len, state, acc, indexObj) {
       lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
     }
     if (lineBuf.length > 0) {
-      processTranscriptLine(lineBuf.toString('utf8'), acc, indexObj, false);
+      processTranscriptLine(lineBuf.toString('utf8'), acc, indexObj, Boolean(acc.fp));
     }
-  }
-  if (state.droppingOversize && offset >= len) {
-    // Track skipped bytes up to next newline
   }
 }
 
@@ -1064,7 +1115,7 @@ function updateAnchorWindow(state, lineWithoutLf) {
 
 function finalizeParserToEntry(state, acc, indexObj, convId, st) {
   let tailObj = null;
-  if (!state.droppingOversize && state.carryLen > 0) {
+  if (!state.discardingOversizedLine && state.carryLen > 0) {
     let remBuf = state.carry.length === 1 ? state.carry[0] : Buffer.concat(state.carry, state.carryLen);
     if (remBuf.length > 0 && remBuf[remBuf.length - 1] === 0x0D) {
       remBuf = remBuf.subarray(0, remBuf.length - 1);
@@ -1166,7 +1217,9 @@ function parseTranscriptSync(filePath, st, prevEntry, convId, indexObj, allowTai
       oversizeBytes: 0,
       carry: [],
       carryLen: 0,
-      droppingOversize: false,
+      discardingOversizedLine: false,
+      oversizeTailBuf: Buffer.allocUnsafe(63),
+      oversizeTailLen: 0,
       headBuf: Buffer.allocUnsafe(256),
       headLen: 0,
       anchorBuf: Buffer.allocUnsafe(64),
@@ -1273,7 +1326,9 @@ async function parseTranscriptAsync(filePath, st, prevEntry, convId, indexObj, a
       oversizeBytes: 0,
       carry: [],
       carryLen: 0,
-      droppingOversize: false,
+      discardingOversizedLine: false,
+      oversizeTailBuf: Buffer.allocUnsafe(63),
+      oversizeTailLen: 0,
       headBuf: Buffer.allocUnsafe(256),
       headLen: 0,
       anchorBuf: Buffer.allocUnsafe(64),
@@ -1476,7 +1531,12 @@ function expandPlannerStepsFlat(psFlat, dates) {
   return out;
 }
 
-function createConvMetaRecord(entry, dates) {
+function isHostBrainRelKey(relKey) {
+  if (!relKey || typeof relKey !== 'string') return true;
+  return !relKey.startsWith('antigravity-cli/') && !relKey.startsWith('antigravity_cli/');
+}
+
+function createConvMetaRecord(entry, dates, relKey = '') {
   const mtimeDateKey = formatLocalDateKey(new Date(entry.m));
   const tailFbKey = entry.t && entry.t.fb >= 0 ? dates[entry.t.fb] : '';
   const commFbKey = entry.fb >= 0 ? dates[entry.fb] : '';
@@ -1492,6 +1552,7 @@ function createConvMetaRecord(entry, dates) {
     mtimeMs: Math.round(entry.m),
     fallbackDateKey,
     firstPrompt,
+    hasHostTranscript: isHostBrainRelKey(relKey),
     _entries: rawEntries,
     get plannerSteps() {
       if (!expandedPs) {
@@ -1522,10 +1583,11 @@ function createConvMetaRecord(entry, dates) {
       }
       return expandedSd;
     },
-    addEntry(nextEntry) {
+    addEntry(nextEntry, nextRelKey = '') {
       rawEntries.push(nextEntry);
       rec.size += nextEntry.s;
       rec.mtimeMs = Math.max(rec.mtimeMs, Math.round(nextEntry.m));
+      if (isHostBrainRelKey(nextRelKey)) rec.hasHostTranscript = true;
       const nTailFb = nextEntry.t && nextEntry.t.fb >= 0 ? dates[nextEntry.t.fb] : '';
       const nCommFb = nextEntry.fb >= 0 ? dates[nextEntry.fb] : '';
       rec.fallbackDateKey = nTailFb || nCommFb || formatLocalDateKey(new Date(nextEntry.m));
@@ -1766,12 +1828,13 @@ function scanLocalTranscriptsAndArchive(home, options = {}) {
     }
   };
 
-  // 1. Scan conversations/*.pb (skip statSync for already indexed .pb files on FAST sweep)
+  // 1. Scan conversations/*.{pb,db} (skip statSync for already indexed files on FAST sweep)
   let pbCount = 0;
   const pbConvIds = new Set();
+  const hostConvIds = new Set();
   const seenPbKeys = new Set();
   let convListingFailed = false;
-  const scanConvFolder = dir => {
+  const scanConvFolder = (dir, isHostDir = false) => {
     try {
       if (!fs.existsSync(dir)) return;
       for (const name of fs.readdirSync(dir)) {
@@ -1782,8 +1845,11 @@ function scanLocalTranscriptsAndArchive(home, options = {}) {
         const cachedTs = indexObj.pb[relKey];
         if (!isFullSweep && typeof cachedTs === 'number' && cachedTs > 0) {
           pbCount++;
-          const stem = name.replace(/\.pb$/i, '');
-          if (stem) pbConvIds.add(stem);
+          const stem = name.replace(/\.(?:pb|db)$/i, '');
+          if (stem) {
+            pbConvIds.add(stem);
+            if (isHostDir) hostConvIds.add(stem);
+          }
           registerInstallDate(formatLocalDateKey(new Date(cachedTs)));
           continue;
         }
@@ -1791,8 +1857,11 @@ function scanLocalTranscriptsAndArchive(home, options = {}) {
           const st = fs.statSync(p);
           if (st.isFile()) {
             pbCount++;
-            const stem = name.replace(/\.pb$/i, '');
-            if (stem) pbConvIds.add(stem);
+            const stem = name.replace(/\.(?:pb|db)$/i, '');
+            if (stem) {
+              pbConvIds.add(stem);
+              if (isHostDir) hostConvIds.add(stem);
+            }
             const ts = st.birthtimeMs && st.birthtimeMs > 946684800000 ? Math.min(st.birthtimeMs, st.mtimeMs) : st.mtimeMs;
             if (ts > 946684800000) {
               if (indexObj.pb[relKey] !== ts) {
@@ -1808,9 +1877,9 @@ function scanLocalTranscriptsAndArchive(home, options = {}) {
       if (err && err.code !== 'ENOENT') convListingFailed = true;
     }
   };
-  scanConvFolder(convDir);
+  scanConvFolder(convDir, true);
   for (const cliFolder of ['antigravity-cli', 'antigravity_cli']) {
-    scanConvFolder(path.join(geminiBase, cliFolder, 'conversations'));
+    scanConvFolder(path.join(geminiBase, cliFolder, 'conversations'), false);
   }
   if (!convListingFailed) {
     for (const existingPb of Object.keys(indexObj.pb)) {
@@ -1970,8 +2039,8 @@ function scanLocalTranscriptsAndArchive(home, options = {}) {
     if (job.convId) {
       transcriptConvIds.add(job.convId);
       const existing = convTranscriptMeta.get(job.convId);
-      if (existing) existing.addEntry(entry);
-      else convTranscriptMeta.set(job.convId, createConvMetaRecord(entry, indexObj.dates));
+      if (existing) existing.addEntry(entry, job.relKey);
+      else convTranscriptMeta.set(job.convId, createConvMetaRecord(entry, indexObj.dates, job.relKey));
     }
     accumulateEntryDaily(entry, indexObj.dates, scannedDaily, registerInstallDate);
   }
@@ -1993,6 +2062,7 @@ function scanLocalTranscriptsAndArchive(home, options = {}) {
     registerInstallDate,
     pbCount,
     pbConvIds,
+    hostConvIds,
     transcriptCount: transcriptJobs.length,
     transcriptConvIds,
     diskChildToParent,
@@ -2054,9 +2124,11 @@ async function scanLocalTranscriptsAndArchiveAsync(home, options = {}) {
 
   let pbCount = 0;
   const pbConvIds = new Set();
+  const hostConvIds = new Set();
   const seenPbKeys = new Set();
   let convListingFailed = false;
   for (const dir of [convDir, path.join(geminiBase, 'antigravity-cli', 'conversations'), path.join(geminiBase, 'antigravity_cli', 'conversations')]) {
+    const isHostDir = dir === convDir;
     let names;
     try {
       names = await fsp.readdir(dir);
@@ -2072,8 +2144,11 @@ async function scanLocalTranscriptsAndArchiveAsync(home, options = {}) {
       const cachedTs = indexObj.pb[relKey];
       if (!isFullSweep && typeof cachedTs === 'number' && cachedTs > 0) {
         pbCount++;
-        const stem = name.replace(/\.pb$/i, '');
-        if (stem) pbConvIds.add(stem);
+        const stem = name.replace(/\.(?:pb|db)$/i, '');
+        if (stem) {
+          pbConvIds.add(stem);
+          if (isHostDir) hostConvIds.add(stem);
+        }
         registerInstallDate(formatLocalDateKey(new Date(cachedTs)));
         continue;
       }
@@ -2081,8 +2156,11 @@ async function scanLocalTranscriptsAndArchiveAsync(home, options = {}) {
         const st = await fsp.stat(p);
         if (st.isFile()) {
           pbCount++;
-          const stem = name.replace(/\.pb$/i, '');
-          if (stem) pbConvIds.add(stem);
+          const stem = name.replace(/\.(?:pb|db)$/i, '');
+          if (stem) {
+            pbConvIds.add(stem);
+            if (isHostDir) hostConvIds.add(stem);
+          }
           const ts = st.birthtimeMs && st.birthtimeMs > 946684800000 ? Math.min(st.birthtimeMs, st.mtimeMs) : st.mtimeMs;
           if (ts > 946684800000) {
             if (indexObj.pb[relKey] !== ts) {
@@ -2251,8 +2329,8 @@ async function scanLocalTranscriptsAndArchiveAsync(home, options = {}) {
     if (job.convId) {
       transcriptConvIds.add(job.convId);
       const existing = convTranscriptMeta.get(job.convId);
-      if (existing) existing.addEntry(entry);
-      else convTranscriptMeta.set(job.convId, createConvMetaRecord(entry, indexObj.dates));
+      if (existing) existing.addEntry(entry, job.relKey);
+      else convTranscriptMeta.set(job.convId, createConvMetaRecord(entry, indexObj.dates, job.relKey));
     }
     accumulateEntryDaily(entry, indexObj.dates, scannedDaily, registerInstallDate);
     await maybeYield();
@@ -2275,6 +2353,7 @@ async function scanLocalTranscriptsAndArchiveAsync(home, options = {}) {
     registerInstallDate,
     pbCount,
     pbConvIds,
+    hostConvIds,
     transcriptCount: transcriptJobs.length,
     transcriptConvIds,
     diskChildToParent,
@@ -2441,6 +2520,11 @@ function persistModelAttributionDiskCache(attrPath, attrCache, convTranscriptMet
             const diskEntry = mergedConvs[cid];
             if (!diskEntry) {
               mergedConvs[cid] = localEntry;
+              continue;
+            }
+            const diskHasItems = Array.isArray(diskEntry.items) && diskEntry.items.length > 0;
+            const localHasItems = Array.isArray(localEntry?.items) && localEntry.items.length > 0;
+            if (diskHasItems && !localHasItems) {
               continue;
             }
             const tMeta = convTranscriptMeta?.get?.(cid);
@@ -3136,6 +3220,27 @@ function collectTokenHistory(options = {}) {
   return out;
 }
 
+function hasNonEmptyHostConvFile(agDir, convId) {
+  if (!agDir || !convId) return false;
+  const convDir = path.join(agDir, 'conversations');
+  for (const ext of ['.db', '.pb']) {
+    try {
+      const st = fs.statSync(path.join(convDir, `${convId}${ext}`));
+      if (st.isFile() && st.size > 0) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function hasLocalConversationRecords(agDir, convId, tMeta, prev) {
+  if (Array.isArray(prev?.items) && prev.items.length > 0) return true;
+  if (Array.isArray(tMeta?.plannerSteps) && tMeta.plannerSteps.length > 0) return true;
+  if (Array.isArray(tMeta?.stepDates) && tMeta.stepDates.length > 0) return true;
+  if (tMeta?.firstPrompt) return true;
+  if ((tMeta?.size || 0) > 2) return true;
+  return hasNonEmptyHostConvFile(agDir, convId);
+}
+
 async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
   const home = options.homeDir || process.env.USERPROFILE || os.homedir();
   const origin = options.origin || '';
@@ -3145,11 +3250,15 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
   const attrCache = loadModelAttributionDiskCache(scanCtx.attrPath, scanCtx.legacyAttrPath);
   let attrDirty = Boolean(attrCache.migratedFromV2 && !fs.existsSync(scanCtx.attrPath));
   let liveRescanCompleted = false;
+  let attrIncomplete = false;
+  const deferredConvIds = new Set();
 
   if (origin && /^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) {
     const csrfHint = typeof options.csrfToken === 'string' ? options.csrfToken.trim() : '';
     const hostMeta = await fetchHostUserMeta(origin, options.force === true, csrfHint);
-    if (hostMeta && hostMeta.csrfToken) {
+    if (!hostMeta || !hostMeta.csrfToken) {
+      attrIncomplete = true;
+    } else {
       const trajIndexPromise = fetchTrajectoryIndex(origin, hostMeta.csrfToken, options.force === true);
 
       if (hostMeta.userTier && JSON.stringify(attrCache.userTier) !== JSON.stringify(hostMeta.userTier)) {
@@ -3167,10 +3276,18 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
       const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       for (const [convId, tMeta] of scanCtx.convTranscriptMeta.entries()) {
         if (!uuidRegex.test(convId)) continue;
+        if (tMeta.hasHostTranscript === false && !scanCtx.hostConvIds?.has(convId)) continue;
         const prev = attrCache.conversations[convId];
+        const prevEmptyDespiteLocalSteps = Boolean(
+          prev &&
+          (!Array.isArray(prev.items) || prev.items.length === 0) &&
+          Array.isArray(tMeta.plannerSteps) &&
+          tMeta.plannerSteps.length > 0
+        );
         const needsRefresh = options.forceModelRescan === true ||
           !prev ||
           prev.needsV3Rescan === true ||
+          prevEmptyDespiteLocalSteps ||
           prev.tSize !== tMeta.size ||
           prev.tMtime !== tMeta.mtimeMs;
         if (needsRefresh) {
@@ -3222,29 +3339,33 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
               tMeta.fallbackDateKey
             );
             const items = usageTuples.map((u, idx) => [u.rid, u.modelKey, matchedDates[idx], u.inp, u.cac, u.out]);
-            attrCache.conversations[convId] = {
-              tSize: tMeta.size,
-              tMtime: tMeta.mtimeMs,
-              items
-            };
-            attrDirty = true;
-          } catch {
-            const prev = attrCache.conversations[convId];
-            if (!prev) {
+            if (items.length > 0) {
               attrCache.conversations[convId] = {
                 tSize: tMeta.size,
                 tMtime: tMeta.mtimeMs,
-                items: []
+                items
               };
               attrDirty = true;
-            } else if (prev.needsV3Rescan) {
-              attrCache.conversations[convId] = {
-                tSize: tMeta.size,
-                tMtime: tMeta.mtimeMs,
-                items: Array.isArray(prev.items) ? prev.items : []
-              };
-              attrDirty = true;
+            } else {
+              const prev = attrCache.conversations[convId];
+              const prevHasItems = Array.isArray(prev?.items) && prev.items.length > 0;
+              const hasPlannerSteps = Array.isArray(tMeta?.plannerSteps) && tMeta.plannerSteps.length > 0;
+              const localNonEmpty = hasLocalConversationRecords(scanCtx.agDir, convId, tMeta, prev);
+              if (prevHasItems || hasPlannerSteps || (metaRows.length === 0 && localNonEmpty)) {
+                deferredConvIds.add(convId);
+                attrIncomplete = true;
+              } else {
+                attrCache.conversations[convId] = {
+                  tSize: tMeta.size,
+                  tMtime: tMeta.mtimeMs,
+                  items: []
+                };
+                attrDirty = true;
+              }
             }
+          } catch {
+            deferredConvIds.add(convId);
+            attrIncomplete = true;
           }
         }));
         if (i + batchSize < pendingConvs.length) {
@@ -3267,14 +3388,16 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
     }
   }
 
-  if (attrDirty) {
-    if (liveRescanCompleted) {
-      for (const entry of Object.values(attrCache.conversations)) {
-        if (entry && entry.needsV3Rescan) {
-          delete entry.needsV3Rescan;
-        }
+  if (liveRescanCompleted) {
+    for (const [cid, entry] of Object.entries(attrCache.conversations)) {
+      if (entry && entry.needsV3Rescan && !deferredConvIds.has(cid)) {
+        delete entry.needsV3Rescan;
+        attrDirty = true;
       }
     }
+  }
+
+  if (attrDirty) {
     persistModelAttributionDiskCache(scanCtx.attrPath, attrCache, scanCtx.convTranscriptMeta);
   }
 
@@ -3282,6 +3405,7 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
   return {
     json: JSON.stringify(out),
     hasModels: Boolean(out.hasModelAttribution),
+    attrIncomplete,
     stats: scanCtx.stats
   };
 }
@@ -3298,7 +3422,15 @@ if (IS_COLLECTOR_WORKER && parentPort) {
         try {
           parentPort.postMessage({ t: 'started', id: msg.id });
           const res = await runTokenHistoryJobInThread(msg.options || {}, true);
-          parentPort.postMessage({ t: 'done', id: msg.id, ok: true, json: res.json, hasModels: res.hasModels, stats: res.stats });
+          parentPort.postMessage({
+            t: 'done',
+            id: msg.id,
+            ok: true,
+            json: res.json,
+            hasModels: res.hasModels,
+            attrIncomplete: Boolean(res.attrIncomplete),
+            stats: res.stats
+          });
         } catch (err) {
           parentPort.postMessage({ t: 'done', id: msg.id, ok: false, error: err?.message || String(err), code: err?.code || null });
         }
@@ -3562,7 +3694,7 @@ async function collectTokenHistoryJsonAsync(options = {}) {
     !options.rebuildIndex &&
     cachedTokenHistoryEntry &&
     cachedTokenHistoryEntry.home === home &&
-    (!origin || cachedTokenHistoryEntry.hasModels) &&
+    (!origin || (cachedTokenHistoryEntry.hasModels && !cachedTokenHistoryEntry.attrIncomplete)) &&
     Date.now() - cachedTokenHistoryEntry.at < 15000
   ) {
     return {
@@ -3600,6 +3732,7 @@ async function collectTokenHistoryJsonAsync(options = {}) {
           home,
           at: Date.now(),
           hasModels: Boolean(msg.hasModels),
+          attrIncomplete: Boolean(msg.attrIncomplete),
           json: msg.json,
           obj: null
         };
@@ -3618,6 +3751,7 @@ async function collectTokenHistoryJsonAsync(options = {}) {
       home,
       at: Date.now(),
       hasModels: Boolean(fallbackRes.hasModels),
+      attrIncomplete: Boolean(fallbackRes.attrIncomplete),
       json: fallbackRes.json,
       obj: null
     };
@@ -3690,6 +3824,7 @@ const __test = {
     collectorWorkerFailures = 0;
     workerModeOverride = 'auto';
     testChunkSizeOverride = 0;
+    testMaxLineBytesOverride = 0;
     filesCache.clear();
     conversations.clear();
   },
@@ -3699,6 +3834,9 @@ const __test = {
   },
   setChunkSize(bytes) {
     testChunkSizeOverride = Math.max(0, Number(bytes) || 0);
+  },
+  setMaxLineBufferBytes(bytes) {
+    testMaxLineBytesOverride = Math.max(0, Number(bytes) || 0);
   },
   getLastScanStats() {
     return lastScanStats;

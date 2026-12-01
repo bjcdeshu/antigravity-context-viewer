@@ -1531,6 +1531,335 @@ test('v3.2.0: ASAR in-place patch & byte-exact SHA-256 undo, streaming fallback,
   }
 });
 
+test('regression: oversized single line (> MAX_LINE_BUFFER_BYTES) discards continuation chunks until real LF without polluting anchors or subsequent lines', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { collectTokenHistory, collectTokenHistoryAsync, __test } = require('./meter-collector');
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-oversize-line-'));
+  try {
+    const convId = '11112222-3333-4444-8555-666677778888';
+    const agDir = path.join(tmpHome, '.gemini', 'antigravity');
+    const logDir = path.join(agDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const tFile = path.join(logDir, 'transcript.jsonl');
+
+    // Poison payload embedded inside the tail of an oversized single line: if a truncated
+    // continuation chunk were ever parsed as a standalone line, it would forge fake tokens & prompt!
+    const embeddedFakeStep = JSON.stringify({
+      step_index: 99,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-11-20T01:00:00Z',
+      content: '<USER_REQUEST>FAKE_PROMPT_FROM_TRUNCATED_TAIL</USER_REQUEST>',
+      metadata: {
+        created_at: '2026-11-20T01:00:00Z',
+        token_usage: { input_tokens: 999999, cache_read_tokens: 999999, output_tokens: 999999 }
+      }
+    });
+    const oversizeLine1 = JSON.stringify({
+      step_index: 0,
+      type: 'TOOL_RESULT',
+      screenshot_b64: 'A'.repeat(420),
+      tail_trap: embeddedFakeStep
+    }).replace(/\n/g, '');
+
+    const realUser = JSON.stringify({
+      step_index: 1,
+      type: 'USER_INPUT',
+      created_at: '2026-11-20T02:00:00Z',
+      content: '<USER_REQUEST>真实首条用户提问</USER_REQUEST>'
+    });
+    const realPlan1 = JSON.stringify({
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-11-20T02:01:00Z',
+      metadata: {
+        created_at: '2026-11-20T02:01:00Z',
+        token_usage: { input_tokens: 4000, cache_read_tokens: 16000, output_tokens: 500 }
+      }
+    });
+    const oversizeMidLine = JSON.stringify({
+      step_index: 3,
+      type: 'TOOL_RESULT',
+      screenshot_b64: 'B'.repeat(450),
+      tail_trap: embeddedFakeStep
+    }).replace(/\n/g, '');
+    const realPlan2 = JSON.stringify({
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-11-20T02:05:00Z',
+      metadata: {
+        created_at: '2026-11-20T02:05:00Z',
+        token_usage: { input_tokens: 6000, cache_read_tokens: 24000, output_tokens: 800 }
+      }
+    });
+
+    // Test across small multi-chunk sizes AND single-chunk threshold crossing (chunkSz=2048 > maxLine=320)
+    // in both sync and async parsers.
+    for (const useAsync of [false, true]) {
+      for (const chunkSz of [7, 19, 64, 2048]) {
+        __test.resetState();
+        __test.setWorkerMode('off');
+        __test.setChunkSize(chunkSz);
+        __test.setMaxLineBufferBytes(320);
+        try { fs.unlinkSync(path.join(agDir, 'transcript_scan_index_v1.json')); } catch {}
+        try { fs.unlinkSync(path.join(agDir, 'token_usage_archive_v3.json')); } catch {}
+
+        const runScan = async (extra = {}) => (
+          useAsync
+            ? await collectTokenHistoryAsync({ homeDir: tmpHome, force: true, useWorker: false, ...extra })
+            : collectTokenHistory({ homeDir: tmpHome, force: true, ...extra })
+        );
+
+        // Phase 1: file starts with oversized line 1, followed by real user + planner + ending on oversized mid line (\r\n)
+        const content1 = `${oversizeLine1}\n${realUser}\n${realPlan1}\r\n${oversizeMidLine}\r\n`;
+        fs.writeFileSync(tFile, content1, 'utf8');
+
+        const r1 = await runScan();
+        assert.equal(r1.summary.grandTotalTokens, 20500, `Fake tail tokens must never leak (async=${useAsync}, chunk=${chunkSz})`);
+        assert.equal(r1.dailyMap['2026-11-20'].steps, 1);
+        assert.equal(r1.sessionRollups[convId].title, '真实首条用户提问');
+
+        // Phase 2: append realPlan2 + an UNTERMINATED oversized line at EOF -> must hit incremental tail cursor (filesTail === 1)!
+        const incompleteOversizeTail = `{"step_index":5,"blob":"${'C'.repeat(420)}","trap":${embeddedFakeStep}`;
+        const content2 = `${content1}${realPlan2}\n${incompleteOversizeTail}`;
+        fs.writeFileSync(tFile, content2, 'utf8');
+        const t2 = new Date(Date.now() + 2000);
+        fs.utimesSync(tFile, t2, t2);
+
+        const r2 = await runScan();
+        const st2 = __test.getLastScanStats();
+        assert.equal(st2.filesTail, 1, `Rolling 64-byte anchor after oversized line must match disk for tail resume (async=${useAsync}, chunk=${chunkSz})`);
+        assert.equal(st2.filesFull, 0);
+        assert.equal(r2.summary.grandTotalTokens, 20500 + 30800);
+        assert.equal(r2.dailyMap['2026-11-20'].steps, 2);
+
+        // Phase 3: finish the unterminated oversized line with '\n' and append one more real step -> must still resume via tail!
+        const realPlan3 = JSON.stringify({
+          step_index: 6,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T02:10:00Z',
+          metadata: {
+            created_at: '2026-11-20T02:10:00Z',
+            token_usage: { input_tokens: 1000, cache_read_tokens: 3000, output_tokens: 200 }
+          }
+        });
+        const content3 = `${content2}"}\n${realPlan3}\n`;
+        fs.writeFileSync(tFile, content3, 'utf8');
+        const t3 = new Date(Date.now() + 4000);
+        fs.utimesSync(tFile, t3, t3);
+
+        const r3 = await runScan();
+        const st3 = __test.getLastScanStats();
+        assert.equal(st3.filesTail, 1, `Unterminated oversized EOF must preserve prior committed anchor (async=${useAsync}, chunk=${chunkSz})`);
+        assert.equal(r3.summary.grandTotalTokens, 20500 + 30800 + 4200);
+        assert.equal(r3.dailyMap['2026-11-20'].steps, 3);
+
+        // Oracle parity check against full index rebuild
+        try { fs.unlinkSync(path.join(agDir, 'token_usage_archive_v3.json')); } catch {}
+        const oracle = await runScan({ rebuildIndex: true });
+        assert.deepEqual(r3.dailyMap, oracle.dailyMap);
+        assert.equal(r3.summary.grandTotalTokens, oracle.summary.grandTotalTokens);
+      }
+    }
+  } finally {
+    __test.resetState();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('regression: language_server transient RPC failure or empty array never poisons model_attribution_cache_v3 for non-empty local sessions while caching genuine 0-step sessions', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const crypto = require('node:crypto');
+  const https = require('node:https');
+  const { collectTokenHistoryAsync, __test } = require('./meter-collector');
+
+  const derLen = n => {
+    if (n < 0x80) return Buffer.from([n]);
+    const hex = n.toString(16);
+    const bytes = Buffer.from(hex.length % 2 ? '0' + hex : hex, 'hex');
+    return Buffer.concat([Buffer.from([0x80 | bytes.length]), bytes]);
+  };
+  const tlv = (tag, body) => Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  const seq = (...items) => tlv(0x30, Buffer.concat(items));
+  const set = (...items) => tlv(0x31, Buffer.concat(items));
+  const oid = bytes => tlv(0x06, Buffer.from(bytes));
+  const utf8 = s => tlv(0x0c, Buffer.from(s, 'utf8'));
+  const utctime = s => tlv(0x17, Buffer.from(s, 'ascii'));
+  const makeTlsCreds = () => {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const spki = publicKey.export({ type: 'spki', format: 'der' });
+    const alg = seq(oid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+    const cn = seq(set(seq(oid([0x55, 0x04, 0x03]), utf8('127.0.0.1'))));
+    const validity = seq(utctime('250101000000Z'), utctime('350101000000Z'));
+    const tbs = seq(tlv(0x02, Buffer.from([0x01])), alg, cn, validity, cn, spki);
+    const sig = crypto.sign('sha256', tbs, privateKey);
+    const certDer = seq(tbs, alg, tlv(0x03, Buffer.concat([Buffer.from([0x00]), sig])));
+    return {
+      key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      cert: `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`
+    };
+  };
+
+  let serverHealthy = false;
+  const metaRpcCounts = new Map();
+  const convErrA = 'aaaa0001-0000-4000-8000-000000000001';      // transcript has steps -> Poll 1 HTTP 503
+  const convEmptyRpcB = 'bbbb0002-0000-4000-8000-000000000002'; // transcript has steps -> Poll 1 returns []
+  const convDbOnlyC = 'cccc0003-0000-4000-8000-000000000003';   // 0B transcript + non-empty .db -> Poll 1 returns []
+  const convPriorD = 'dddd0004-0000-4000-8000-000000000004';    // prior valid cache + needsV3Rescan -> Poll 1 returns []
+  const convZeroStepE = 'eeee0005-0000-4000-8000-000000000005'; // genuine 0-step empty conversation -> Poll 1 returns []
+  const convCliOnlyF = 'ffff0006-0000-4000-8000-000000000006';  // antigravity-cli only -> never sent to GUI LS
+
+  const srv = https.createServer(makeTlsCreds(), (req, res) => {
+    let raw = '';
+    req.on('data', c => { raw += c; });
+    req.on('end', () => {
+      if (req.url.endsWith('/GetUserStatus')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ userStatus: { userTier: { id: 'ultra', name: 'Ultra' }, cascadeModelConfigData: { clientModelConfigs: [] } } }));
+        return;
+      }
+      if (req.url.endsWith('/GetAllCascadeTrajectories')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ trajectorySummaries: {} }));
+        return;
+      }
+      if (req.url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        const body = JSON.parse(raw || '{}');
+        const cid = body.cascadeId;
+        metaRpcCounts.set(cid, (metaRpcCounts.get(cid) || 0) + 1);
+        if (cid === convZeroStepE) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ generatorMetadata: [] }));
+          return;
+        }
+        if (!serverHealthy) {
+          if (cid === convErrA) {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'language_server busy' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ generatorMetadata: [] }));
+          return;
+        }
+        const modelByConv = {
+          [convErrA]: ['Gemini 4 Carbon (High)', 10000, 40000, 2000],
+          [convEmptyRpcB]: ['Gemini 4 Neon (High)', 20000, 60000, 3000],
+          [convDbOnlyC]: ['Claude Opus 5.5', 5000, 15000, 1000],
+          [convPriorD]: ['Claude Opus 5.5', 8000, 22000, 1500]
+        };
+        const m = modelByConv[cid];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          generatorMetadata: m ? [{
+            stepIndices: [1],
+            chatModel: {
+              modelDisplayName: m[0],
+              usage: { responseId: `rid-${cid}`, inputTokens: m[1], cacheReadTokens: m[2], outputTokens: m[3] }
+            }
+          }] : []
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const origin = `https://127.0.0.1:${srv.address().port}`;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-attr-guard-'));
+
+  try {
+    __test.resetState();
+    const agDir = path.join(tmpHome, '.gemini', 'antigravity');
+    const convDir = path.join(agDir, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+
+    const writeHostTranscript = (cid, content) => {
+      const d = path.join(agDir, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, 'transcript.jsonl'), content, 'utf8');
+    };
+    const mkPlanLine = (inp, cac, out) => JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-11-25T03:00:00Z',
+      metadata: {
+        created_at: '2026-11-25T03:00:00Z',
+        token_usage: { input_tokens: inp, cache_read_tokens: cac, output_tokens: out }
+      }
+    }) + '\n';
+
+    writeHostTranscript(convErrA, mkPlanLine(10000, 40000, 2000));
+    writeHostTranscript(convEmptyRpcB, mkPlanLine(20000, 60000, 3000));
+    writeHostTranscript(convDbOnlyC, ''); // 0-byte transcript, but non-empty SQLite .db exists!
+    fs.writeFileSync(path.join(convDir, `${convDbOnlyC}.db`), Buffer.alloc(4096, 0x53));
+    writeHostTranscript(convPriorD, mkPlanLine(8000, 22000, 1500));
+    writeHostTranscript(convZeroStepE, ''); // truly empty 0-step new conversation (no .db)
+
+    // CLI-only conversation under ~/.gemini/antigravity-cli/brain
+    const cliLogDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', convCliOnlyF, '.system_generated', 'logs');
+    fs.mkdirSync(cliLogDir, { recursive: true });
+    fs.writeFileSync(path.join(cliLogDir, 'transcript.jsonl'), mkPlanLine(3000, 9000, 400), 'utf8');
+
+    // Seed convPriorD in v3 cache with prior valid attribution + needsV3Rescan: true
+    const attrPath = path.join(agDir, 'model_attribution_cache_v3.json');
+    fs.writeFileSync(attrPath, JSON.stringify({
+      schemaVersion: 3,
+      conversations: {
+        [convPriorD]: {
+          tSize: 10,
+          tMtime: 100,
+          needsV3Rescan: true,
+          items: [[`rid-${convPriorD}`, 'claude-opus-5-5', '2026-11-25', 8000, 22000, 1500]]
+        }
+      }
+    }), 'utf8');
+
+    // Poll 1 (language_server unhealthy: 503 on A, empty [] on B/C/D/E)
+    serverHealthy = false;
+    const out1 = await collectTokenHistoryAsync({ homeDir: tmpHome, origin, csrfToken: 'tok-1', force: true });
+    const saved1 = JSON.parse(fs.readFileSync(attrPath, 'utf8'));
+
+    assert.equal(saved1.conversations[convErrA], undefined, 'RPC 503 must NOT persist empty cache entry');
+    assert.equal(saved1.conversations[convEmptyRpcB], undefined, 'Empty RPC on non-empty transcript must NOT persist empty cache entry');
+    assert.equal(saved1.conversations[convDbOnlyC], undefined, 'Empty RPC on non-empty local .db must NOT persist empty cache entry');
+    assert.equal(saved1.conversations[convPriorD].items.length, 1, 'Transient empty RPC must NOT clobber existing attribution');
+    assert.equal(saved1.conversations[convPriorD].needsV3Rescan, true, 'Failed V3 rescan must retain needsV3Rescan flag');
+    assert.deepEqual(saved1.conversations[convZeroStepE]?.items, [], 'Genuine 0-step empty conversation IS cached cleanly');
+    assert.equal(metaRpcCounts.get(convCliOnlyF) || 0, 0, 'CLI-only conversation must not query GUI language_server');
+    assert.equal(out1.dailyMap['2026-11-25'].models['claude-opus-5-5'].total, 31500);
+
+    // Poll 2: language_server recovers; NO file mtime changes and NO force:true passed -> must auto-retry & heal!
+    serverHealthy = true;
+    const out2 = await collectTokenHistoryAsync({ homeDir: tmpHome, origin, csrfToken: 'tok-1' });
+    const saved2 = JSON.parse(fs.readFileSync(attrPath, 'utf8'));
+
+    assert.equal(metaRpcCounts.get(convZeroStepE), 1, 'Genuine 0-step session was NOT re-queried on Poll 2');
+    assert.equal(saved2.conversations[convErrA]?.items?.[0]?.[1], 'gemini-4-carbon');
+    assert.equal(saved2.conversations[convEmptyRpcB]?.items?.[0]?.[1], 'gemini-4-neon');
+    assert.equal(saved2.conversations[convDbOnlyC]?.items?.[0]?.[1], 'claude-opus-5-5');
+    assert.equal(saved2.conversations[convPriorD]?.needsV3Rescan, undefined, 'Succeeded V3 rescan clears needsV3Rescan');
+    assert.equal(out2.dailyMap['2026-11-25'].models['gemini-4-carbon'].total, 52000);
+    assert.equal(out2.dailyMap['2026-11-25'].models['gemini-4-neon'].total, 83000);
+
+    // Poll 3 (steady state): forced poll performs 0 redundant metadata RPCs once all sessions are attributed
+    const snapshotCounts = new Map(metaRpcCounts);
+    await collectTokenHistoryAsync({ homeDir: tmpHome, origin, csrfToken: 'tok-1', force: true });
+    assert.deepEqual(metaRpcCounts, snapshotCounts, 'All settled sessions hit disk attribution cache on Poll 3');
+  } finally {
+    await __test.shutdownWorker();
+    __test.resetState();
+    await new Promise(resolve => srv.close(resolve));
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
 
 
 

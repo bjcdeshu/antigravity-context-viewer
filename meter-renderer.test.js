@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm'), core = require('./meter-core');
 const source = fs.readFileSync(require('node:path').join(__dirname, 'meter-renderer.js'), 'utf8');
 function session(unknown = 0) { return { groups: Object.fromEntries(['user','assistant','thinking','tools','summaries','system','definitions'].map(k => [k,core.empty()])), total: { chars: 100, low: 10, high: 50 }, attachmentTotal: core.empty(), attachments: unknown ? [{ name: '<img onerror=bad>', status: 'unknown', unknownParts: ['图像 token 未知'], chars: 0, source: 'user' }] : [], unknownFiles: unknown, steps: 10, userMessages: 2, assistantMessages: 3 }; }
-function harness(scanSession = session()) {
+function harness(scanSession = session(), customDate = Date) {
   const elements = new Map();
   const listeners = new Map();
   const element = () => {
@@ -36,7 +36,7 @@ function harness(scanSession = session()) {
   };
   const host = element(); host.attachShadow = () => ({ set innerHTML(value) {}, getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); } });
   const pending = [], scans = [], timers = [], docListeners = new Map();
-  const sandbox = { location: { protocol: 'https:', hostname: '127.0.0.1', pathname: '/c/11111111-1111-1111-1111-111111111111' }, document: { createElement: () => element(), documentElement: { appendChild() {} }, addEventListener(t, fn) { docListeners.set(t, fn); }, removeEventListener(t) { docListeners.delete(t); }, hidden: false }, window: { __APP_CONFIG__: { csrfToken: 'test' }, contextMeterAPI: { scan: id => new Promise(resolve => scans.push({ id, resolve })) } }, __AGContextMeterCore: core, AbortController, Date, setTimeout: () => 1, clearTimeout() {}, setInterval(callback) { timers.push(callback); return 1; }, clearInterval() {}, fetch(url, options) { return new Promise(resolve => pending.push({ url, options, resolve })); } };
+  const sandbox = { location: { protocol: 'https:', hostname: '127.0.0.1', pathname: '/c/11111111-1111-1111-1111-111111111111' }, document: { createElement: () => element(), documentElement: { appendChild() {} }, addEventListener(t, fn) { docListeners.set(t, fn); }, removeEventListener(t) { docListeners.delete(t); }, hidden: false }, window: { __APP_CONFIG__: { csrfToken: 'test' }, contextMeterAPI: { scan: id => new Promise(resolve => scans.push({ id, resolve })) } }, __AGContextMeterCore: core, AbortController, Date: customDate, setTimeout: () => 1, clearTimeout() {}, setInterval(callback) { timers.push(callback); return 1; }, clearInterval() {}, fetch(url, options) { return new Promise(resolve => pending.push({ url, options, resolve })); } };
   // First createElement call is the host; later calls are safe text-only file rows.
   let first = true; sandbox.document.createElement = () => { if (first) { first = false; return host; } return element(); };
   vm.createContext(sandbox); vm.runInContext(source, sandbox);
@@ -707,10 +707,17 @@ test('Direction B: Context Breakdown micro-bar, cache hit rate, and Quiet-by-Def
 });
 
 test('v2.30.0: 5 heatmap views (daily, weekly, monthly calendar grid, yearly 12-month bubble chart, cumulative) and bottom interval summary bar', () => {
-  const h = harness();
+  const fixedMs = Date.parse('2026-11-15T12:00:00Z');
+  class FixedDate extends Date {
+    constructor(...args) {
+      super(...(args.length === 0 ? [fixedMs] : args));
+    }
+    static now() { return fixedMs; }
+  }
+  const h = harness(session(), FixedDate);
   const api = h.sandbox.__AGContextMeter;
 
-  const now = new Date();
+  const now = new FixedDate();
   const curY = now.getFullYear();
   const curM = String(now.getMonth() + 1).padStart(2, '0');
   const d1 = `${curY}-${curM}-01`;
