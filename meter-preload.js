@@ -15,6 +15,9 @@ try {
       contextBridge.exposeInMainWorld('contextMeterAPI', {
         scan: (id, force) => ipcRenderer.invoke('context-meter:scan', id, force === true),
         getTokenHistory: force => ipcRenderer.invoke('context-meter:token-history', force === true),
+        getQuotaStatus: force => ipcRenderer.invoke('context-meter:quota-status', force === true),
+        getApiKeyLedgers: () => ipcRenderer.invoke('context-meter:apikey-ledger', 'get'),
+        saveApiKeyLedgers: store => ipcRenderer.invoke('context-meter:apikey-ledger', 'set', store),
         pollMetadata: (id, offset) => ipcRenderer.invoke('context-meter:poll-metadata', id, Number(offset) || 0),
         syncOverlay: opts => ipcRenderer.invoke('context-meter:sync-overlay', opts)
       });

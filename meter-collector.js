@@ -184,7 +184,9 @@ const ALLOWED_LS_METHODS = new Set([
   'GetCascadeTrajectorySteps',
   'GetCascadeTrajectoryGeneratorMetadata',
   'GetAllCascadeTrajectories',
-  'GetUserStatus'
+  'GetUserStatus',
+  'GetGeminiApiKeyStatus',
+  'RetrieveUserQuotaSummary'
 ]);
 
 function request(origin, method, body, token, rawJsonText = false) {
@@ -215,6 +217,7 @@ function request(origin, method, body, token, rawJsonText = false) {
           const text = Buffer.concat(chunks).toString();
           if (response.statusCode !== 200) {
             const err = new Error(`本机接口 HTTP ${response.statusCode}`);
+            err.statusCode = response.statusCode;
             if (response.statusCode === 401 || response.statusCode === 403) err.code = 'AUTH';
             reject(err);
           } else {
@@ -412,6 +415,114 @@ async function scanFiles(media) {
 }
 
 const hostMetaByOrigin = new Map();
+const quotaStatusByOrigin = new Map();
+
+async function collectQuotaStatusAsync(origin, options = {}) {
+  if (!origin || !/^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) {
+    throw new Error('无效本机服务地址');
+  }
+  const force = options.force === true;
+  const csrfHint = typeof options.csrfToken === 'string' ? options.csrfToken.trim() : '';
+  const cached = quotaStatusByOrigin.get(origin);
+  if (
+    !force &&
+    cached &&
+    cached.csrfToken &&
+    (!csrfHint || cached.csrfToken === csrfHint) &&
+    Date.now() - cached.at < 25000
+  ) {
+    return cached.payload;
+  }
+
+  const hostMeta = await fetchHostUserMeta(origin, force, csrfHint);
+  let token = csrfHint || hostMeta?.csrfToken || '';
+  if (!token) {
+    const authErr = new Error('未取得本机鉴权配置');
+    authErr.code = 'AUTH';
+    throw authErr;
+  }
+
+  let degraded = false;
+  let apiKeyStatus = cached?.payload?.apiKeyStatus
+    ? { ...cached.payload.apiKeyStatus }
+    : {
+        active: false,
+        hasSavedKey: false,
+        supported: false,
+        savedKeyLength: 0,
+        savedKeySuffix: '',
+        errorMessage: '',
+        restartMessage: ''
+      };
+  try {
+    const akRes = await request(origin, 'GetGeminiApiKeyStatus', {}, token);
+    if (akRes && typeof akRes === 'object') {
+      apiKeyStatus = {
+        active: Boolean(akRes.active),
+        hasSavedKey: Boolean(akRes.hasSavedKey),
+        supported: akRes.supported !== false,
+        savedKeyLength: Math.max(0, Number(akRes.savedKeyLength) || 0),
+        savedKeySuffix: typeof akRes.savedKeySuffix === 'string' ? akRes.savedKeySuffix.trim() : '',
+        errorMessage: typeof akRes.errorMessage === 'string' ? akRes.errorMessage : '',
+        restartMessage: typeof akRes.restartMessage === 'string' ? akRes.restartMessage : ''
+      };
+    }
+  } catch (akErr) {
+    if (akErr && akErr.code === 'AUTH') {
+      quotaStatusByOrigin.delete(origin);
+      throw akErr;
+    }
+    if (akErr && akErr.statusCode === 404) {
+      apiKeyStatus = {
+        active: false,
+        hasSavedKey: false,
+        supported: false,
+        savedKeyLength: 0,
+        savedKeySuffix: '',
+        errorMessage: '',
+        restartMessage: ''
+      };
+    } else {
+      degraded = true;
+      if (!cached?.payload?.apiKeyStatus) {
+        apiKeyStatus = { ...apiKeyStatus, statusUnknown: true };
+      }
+    }
+  }
+
+  let quotaSummary = null;
+  if (!apiKeyStatus.active && !apiKeyStatus.statusUnknown) {
+    try {
+      const qRes = await request(origin, 'RetrieveUserQuotaSummary', { forceRefresh: force }, token);
+      quotaSummary = (qRes && typeof qRes === 'object') ? (qRes.response || qRes) : null;
+    } catch (qErr) {
+      if (qErr && qErr.code === 'AUTH') {
+        quotaStatusByOrigin.delete(origin);
+        throw qErr;
+      }
+      if (!qErr || qErr.statusCode !== 404) degraded = true;
+      quotaSummary = cached?.payload?.quotaSummary || null;
+    }
+  }
+
+  const payload = {
+    updatedAt: Date.now(),
+    stale: degraded,
+    apiKeyStatus,
+    quotaSummary,
+    userTier: hostMeta?.userTier || cached?.payload?.userTier || null,
+    cascadeModelConfigs: (hostMeta?.cascadeModelConfigs?.length ? hostMeta.cascadeModelConfigs : cached?.payload?.cascadeModelConfigs) || []
+  };
+  if (!degraded) {
+    setBoundedMap(quotaStatusByOrigin, origin, { at: Date.now(), csrfToken: token, payload }, 8);
+  }
+  return payload;
+}
+
+async function collectQuotaStatusJsonAsync(origin, options = {}) {
+  const payload = await collectQuotaStatusAsync(origin, options);
+  return { json: JSON.stringify(payload) };
+}
 
 async function fetchHostUserMeta(origin, force = false, csrfHint = '') {
   if (!origin || !/^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) return null;
@@ -3817,6 +3928,7 @@ const __test = {
     lastArchiveSigHashByPath.clear();
     archiveCorruptStreaks.clear();
     hostMetaByOrigin.clear();
+    quotaStatusByOrigin.clear();
     trajectoryIndexByOrigin.clear();
     cachedAttrDiskEntry = null;
     cachedTokenHistoryEntry = null;
@@ -3850,6 +3962,8 @@ module.exports = {
   collectTokenHistory,
   collectTokenHistoryAsync,
   collectTokenHistoryJsonAsync,
+  collectQuotaStatusAsync,
+  collectQuotaStatusJsonAsync,
   pollGeneratorMetadataJsonAsync,
   ALLOWED_LS_METHODS,
   parsePlannerStepLine,

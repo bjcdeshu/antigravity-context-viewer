@@ -1860,6 +1860,92 @@ test('regression: language_server transient RPC failure or empty array never poi
   }
 });
 
+test('v3.3.0: normalizeQuotaSummary (5h/7d bottleneck, <=20% countdown, proto3 & oneof wire shapes) and per-suffix API Key balance ledger', () => {
+  const core = require('./meter-core');
+  const nowMs = Date.parse('2026-12-09T02:00:00Z');
+  const reset5hIso = new Date(nowMs + (1 * 60 + 42) * 60000 + 15000).toISOString(); // 1h42m
+  const reset7dSec = Math.floor((nowMs + (4 * 1440 + 6 * 60) * 60000) / 1000); // 4d6h
+
+  // 1) Normal state (>20%): selects bottleneck between 5h (78%) and 7d (64%) -> 7d 64% (quiet: no countdown on pill)
+  const norm = core.normalizeQuotaSummary({
+    response: {
+      groups: [
+        {
+          displayName: 'Gemini 4 Carbon',
+          buckets: [
+            { bucketId: 'carbon-5h', window: '5h', remainingFraction: 0.78, resetTime: reset5hIso },
+            { bucketId: 'carbon-7d', window: 'weekly', remaining: { case: 'remainingFraction', value: 0.64 }, resetTime: { seconds: reset7dSec, nanos: 0 } }
+          ]
+        },
+        {
+          displayName: 'Claude Opus 5.5',
+          buckets: [
+            { bucketId: 'opus-5h', window: '5h', remainingFraction: 0.12, resetTime: reset5hIso },
+            { bucketId: 'opus-7d', window: '7d', remainingFraction: 0.50, resetTime: { seconds: reset7dSec } }
+          ]
+        }
+      ]
+    }
+  }, { currentModel: 'MODEL_PLACEHOLDER_M667', nowMs });
+
+  assert.equal(norm.hasQuota, true);
+  assert.equal(norm.activeGroup.displayName, 'Gemini 4 Carbon', 'Orchestrator (Carbon) M667 maps to Gemini 4 Carbon quota pool');
+  assert.equal(norm.bottleneck.windowCode, '7d');
+  assert.equal(norm.remainingPct, 64);
+  assert.equal(norm.tone, 'normal');
+  assert.equal(norm.pillText, '7d 64%', 'Quiet-by-default: >20% must hide countdown on topbar pill');
+  assert.equal(norm.activeGroup.buckets[0].countdownCompact, '1h42m');
+  assert.equal(norm.activeGroup.buckets[1].countdownCompact, '4d6h');
+
+  // 2) Low quota (<=20%): Opus active -> bottleneck 5h 12% reveals compact countdown on pill
+  const lowOpus = core.normalizeQuotaSummary({
+    groups: [
+      {
+        displayName: 'Claude Opus 5.5',
+        buckets: [
+          { bucketId: 'opus-5h', window: '5h', remainingFraction: 0.14, resetTime: reset5hIso },
+          { bucketId: 'opus-7d', window: '7d', remainingFraction: 0.50, resetTime: { seconds: reset7dSec } }
+        ]
+      }
+    ]
+  }, { currentModel: 'Claude Opus 5.5', nowMs });
+
+  assert.equal(lowOpus.tone, 'warn');
+  assert.equal(lowOpus.pillText, '5h 14% · 1h42m');
+  assert.equal(lowOpus.compactPillText, '5h 14%');
+
+  // 3) Per-key suffix slot isolation & standard USD deduction
+  const slotA = core.resolveApiKeySlotId({ active: true, savedKeyLength: 39, savedKeySuffix: 'x9Qa' });
+  const slotB = core.resolveApiKeySlotId({ active: true, savedKeyLength: 39, savedKeySuffix: '7Kp2' });
+  assert.notEqual(slotA.slotId, slotB.slotId);
+  assert.equal(slotA.displayMask, '•••x9Qa');
+
+  const unconf = core.evaluateApiKeyBalance(null, 12.5);
+  assert.equal(unconf.configured, false);
+  assert.equal(unconf.pillText, 'KEY');
+
+  const dailyMap = {
+    '2026-12-08': { total: 1000000, input: 1000000, output: 0, cache: 0, models: { 'gemini-4-carbon': { input: 1000000, output: 0, cache: 0, total: 1000000 } } },
+    '2026-12-09': { total: 2000000, input: 1000000, output: 1000000, cache: 0, models: { 'gemini-4-carbon': { input: 1000000, output: 1000000, cache: 0, total: 2000000 } } }
+  };
+  const costSinceToday = core.computeStandardCostSinceDate(dailyMap, '2026-12-09');
+  assert.ok(costSinceToday > 10, 'Standard cost on 2026-12-09 must exclude 2026-12-08 and apply standard retail rates');
+
+  const entry = { anchorBalanceUSD: 50, warnThresholdUSD: 20, baselineCostUSD: 10, anchorDate: '2026-12-09', anchorAt: nowMs };
+  const evNormal = core.evaluateApiKeyBalance(entry, 25); // spent $15 -> $35 left (> $20 warn)
+  assert.equal(evNormal.pillText, '$35.00');
+  assert.equal(evNormal.tone, 'normal');
+
+  const evWarn = core.evaluateApiKeyBalance(entry, 42.5); // spent $32.5 -> $17.50 left (<= $20 warn)
+  assert.equal(evWarn.pillText, '$17.50');
+  assert.equal(evWarn.tone, 'warn');
+
+  const evDepleted = core.evaluateApiKeyBalance(entry, 61.25); // spent $51.25 -> -$1.25 (<= 0 danger)
+  assert.equal(evDepleted.pillText, '-$1.25');
+  assert.equal(evDepleted.tone, 'danger');
+});
+
+
 
 
 

@@ -11,7 +11,12 @@
     resolveModelDisplayLabel,
     getModelRates,
     calculateTurnCost,
-    calculateSessionCost
+    calculateSessionCost,
+    normalizeQuotaSummary,
+    resolveApiKeySlotId,
+    computeStandardCostSinceDate,
+    evaluateApiKeyBalance,
+    formatResetTimeZh
   } = (globalThis.__AGContextMeterCore || {});
   const host = document.createElement('div');
   host.id = 'ag-context-meter';
@@ -51,9 +56,11 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.2.2';
+  const METER_VERSION = '3.3.0';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+  const QUOTA_RING_RADIUS = RING_RADIUS;
+  const QUOTA_RING_CIRCUMFERENCE = RING_CIRCUMFERENCE;
 
   shadow.innerHTML = `<style>
     /* =====================================================================
@@ -63,7 +70,7 @@
        ===================================================================== */
     :host{
       position:fixed;top:6px;right:138px;z-index:2147483000;
-      --ag-font-sans:var(--font-sans,"Google Sans Flex","Google Sans",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif);
+      --ag-font-sans:var(--font-sans,"Google Sans Flex","Google Sans",-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif);
       --ag-font-mono:var(--editor-font-family,"Google Sans Code",ui-monospace,"Cascadia Mono",Consolas,monospace);
       --ag-w-regular:var(--font-weight-normal,400);
       --ag-w-medium:var(--font-weight-medium,500);
@@ -80,7 +87,7 @@
       --ag-radius-full:9999px;
       font-family:var(--ag-font-sans);font-size:var(--ag-fs-ui);line-height:1.45;font-weight:var(--ag-w-regular);
       -webkit-app-region:no-drag;user-select:none;display:inline-flex;align-items:center;gap:2px;
-      height:28px;flex-shrink:0;vertical-align:middle;
+      height:calc(var(--spacing,4px) * 7);min-height:28px;flex-shrink:0;vertical-align:middle;
 
       /* Onyx Dark 兜底 */
       --ag-fb-text-primary:#ececef;
@@ -241,13 +248,13 @@
     button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--ag-focus);outline-offset:2px}
     .num{font-variant-numeric:tabular-nums}
 
-    /* ===== 顶栏胶囊：与原生 Onyx 圆形/胶囊按钮一致（9999px） ===== */
+    /* ===== 顶栏胶囊：与原生 Onyx 顶栏按钮同高（h-7 = 28px）且全胶囊图标/数字光学中线严格对齐 ===== */
     .ag-unit{
       display:inline-flex;align-items:center;justify-content:center;
-      height:28px;padding:0 9px;border-radius:var(--ag-radius-full);border:1px solid transparent;
+      height:calc(var(--spacing,4px) * 7);min-height:28px;padding:0 8px;border-radius:var(--ag-radius-full);border:0;
       background:transparent;color:var(--ag-toolbar-fg);
       white-space:nowrap;font-variant-numeric:tabular-nums;
-      font-size:var(--ag-fs-ui);font-weight:var(--ag-w-medium);letter-spacing:-0.005em;gap:5px;
+      font-size:var(--ag-fs-ui);line-height:1;font-weight:var(--ag-w-medium);letter-spacing:-0.005em;gap:5px;
       transition:background-color .14s ease,color .14s ease,opacity .14s ease;
       flex-shrink:0;
     }
@@ -256,11 +263,15 @@
     }
     .ag-unit:active{background:var(--ag-toolbar-bg-active)}
 
-    #badge.ag-unit-ring{padding:0 9px 0 7px;color:var(--ag-custom-context-text,var(--ag-toolbar-fg))}
+    #context-amount,#speed-amount,#quota-amount,#token-amount{
+      display:inline-flex;align-items:center;line-height:1;padding-top:0.5px;
+      font-variant-numeric:tabular-nums;color:inherit;
+    }
+
+    #badge.ag-unit-ring{padding:0 8px 0 7px;color:var(--ag-custom-context-text,var(--ag-toolbar-fg))}
     #badge.ag-unit-ring:hover,#badge.ag-unit-ring:focus-visible,#badge.ag-unit-ring[aria-expanded="true"]{
       color:var(--ag-custom-context-text,var(--ag-toolbar-fg-hover));
     }
-    #context-amount{font-variant-numeric:tabular-nums;color:inherit}
     :host([data-occupancy="warn"]) #context-amount{color:var(--ag-ring-warn)}
     :host([data-occupancy="danger"]) #context-amount{color:var(--ag-ring-danger)}
     .ring-svg{width:18px;height:18px;display:block;flex-shrink:0;overflow:visible}
@@ -274,13 +285,28 @@
 
     #badge-speed{color:var(--ag-custom-speed,var(--ag-toolbar-fg))}
     #badge-speed:hover,#badge-speed:focus-visible,#badge-speed[aria-expanded="true"]{color:var(--ag-custom-speed,var(--ag-toolbar-fg-hover))}
-    .speed-icon{width:13px;height:13px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;opacity:0.85}
-    #speed-amount{font-variant-numeric:tabular-nums;color:inherit}
+    .speed-icon{width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;opacity:0.88}
+
+    #badge-quota{color:var(--ag-toolbar-fg)}
+    #badge-quota[data-mode="subscription"]{padding:0 8px 0 7px}
+    #badge-quota:hover,#badge-quota:focus-visible,#badge-quota[aria-expanded="true"]{color:var(--ag-toolbar-fg-hover)}
+    #badge-quota[data-tone="warn"]{color:var(--ag-warn)}
+    #badge-quota[data-tone="danger"]{color:var(--ag-danger)}
+    #badge-quota[data-tone="muted"]{opacity:0.8}
+    #badge-quota[data-tone="muted"]:hover,#badge-quota[data-tone="muted"]:focus-visible{opacity:1}
+    .quota-ring-wrap{width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+    #badge-quota[data-mode="apikey"] .quota-ring-wrap{display:none!important}
+    #badge-quota[data-mode="subscription"] .quota-key-icon{display:none!important}
+    .quota-ring-svg{width:18px;height:18px;display:block;flex-shrink:0;overflow:visible}
+    .quota-ring-track{stroke:var(--ag-ring-track-default)}
+    .quota-ring-fill{stroke:var(--ag-ring-used-default);transition:stroke-dasharray .22s ease,stroke .15s ease}
+    #badge-quota[data-tone="warn"] .quota-ring-fill{stroke:var(--ag-warn)}
+    #badge-quota[data-tone="danger"] .quota-ring-fill{stroke:var(--ag-danger)}
+    .quota-key-icon{width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;opacity:0.88}
 
     #badge-tokens{color:var(--ag-custom-token-total,var(--ag-toolbar-fg))}
     #badge-tokens:hover,#badge-tokens:focus-visible,#badge-tokens[aria-expanded="true"]{color:var(--ag-custom-token-total,var(--ag-toolbar-fg-hover))}
-    .token-fire-dot{width:6px;height:6px;border-radius:50%;background:var(--ag-accent);flex-shrink:0;opacity:0.9}
-    #token-amount{font-variant-numeric:tabular-nums;color:inherit}
+    .token-fire-dot{width:6px;height:6px;border-radius:50%;background:var(--ag-accent);flex-shrink:0;opacity:0.92}
 
     #badge-overflow{width:28px;height:28px;padding:0;display:none}
     .overflow-icon{width:14px;height:14px;display:block}
@@ -289,14 +315,17 @@
     :host([data-layout="compact"]){gap:1px}
     :host([data-layout="compact"]) #badge.ag-unit-ring,
     :host([data-layout="compact"]) #badge-speed,
+    :host([data-layout="compact"]) #badge-quota,
     :host([data-layout="compact"]) #badge-tokens{padding:0 6px;font-size:11.5px;gap:4px}
     :host([data-layout="minimal"]) #badge.ag-unit-ring{padding:0 7px 0 5px;font-size:11.5px;gap:4px}
     :host([data-layout="minimal"]) #badge-speed,
+    :host([data-layout="minimal"]) #badge-quota,
     :host([data-layout="minimal"]) #badge-tokens{display:none!important}
     :host([data-layout="minimal"]) #badge-overflow{display:inline-flex!important}
     :host([data-layout="ring-only"]) #badge.ag-unit-ring{width:28px;padding:0;gap:0}
     :host([data-layout="ring-only"]) #context-amount,
     :host([data-layout="ring-only"]) #badge-speed,
+    :host([data-layout="ring-only"]) #badge-quota,
     :host([data-layout="ring-only"]) #badge-tokens,
     :host([data-layout="ring-only"]) #badge-overflow{display:none!important}
 
@@ -318,6 +347,8 @@
     #context-tooltip[data-anchor="context"] .ctx-tip-pct{color:var(--ag-custom-context-text,var(--ag-text-primary))}
     :host([data-occupancy="warn"]) #context-tooltip[data-anchor="context"] .ctx-tip-pct{color:var(--ag-ring-warn)}
     :host([data-occupancy="danger"]) #context-tooltip[data-anchor="context"] .ctx-tip-pct{color:var(--ag-ring-danger)}
+    #context-tooltip[data-anchor="quota"][data-quota-tone="warn"] .ctx-tip-pct{color:var(--ag-warn)}
+    #context-tooltip[data-anchor="quota"][data-quota-tone="danger"] .ctx-tip-pct{color:var(--ag-danger)}
     .ctx-tip-detail{font-size:var(--ag-fs-body);line-height:1.4;font-weight:var(--ag-w-regular);color:var(--ag-text-secondary);margin-top:2px}
     .ctx-tip-detail:empty{display:none}
 
@@ -414,7 +445,54 @@
     }
     #panel{width:450px}
     #panel-tokens{width:730px}
+    #panel-quota{width:356px}
     .ag-panel[hidden]{display:block!important;opacity:0;transform:translateY(-4px);visibility:hidden;pointer-events:none}
+
+    /* 面板 3: 订阅配额 / API Key 余额定锚轻量浮层 */
+    .q-group{padding:8px 0;border-bottom:1px solid var(--ag-hairline)}
+    .q-group:first-child{padding-top:1px}
+    .q-group:last-child{border-bottom:0;padding-bottom:2px}
+    .q-group-hdr{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px}
+    .q-group-name{font-size:var(--ag-fs-body);font-weight:var(--ag-w-semibold);color:var(--ag-text-primary);display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .q-active-dot{width:5px;height:5px;border-radius:50%;background:var(--ag-accent);flex-shrink:0}
+    .q-bucket{margin-top:6px}
+    .q-bucket-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:var(--ag-fs-meta);margin-bottom:3px;font-variant-numeric:tabular-nums}
+    .q-bucket-lbl{color:var(--ag-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+    .q-bucket-pct{font-weight:var(--ag-w-semibold);color:var(--ag-text-primary);flex-shrink:0}
+    .q-bucket-pct[data-tone="warn"]{color:var(--ag-warn)}
+    .q-bucket-pct[data-tone="danger"]{color:var(--ag-danger)}
+    .q-bar-track{width:100%;height:3.5px;background:var(--ag-track-bg);border-radius:var(--ag-radius-full);overflow:hidden}
+    .q-bar-fill{height:100%;border-radius:var(--ag-radius-full);background:var(--ag-ring-used-default);transition:width .22s ease,background-color .18s ease}
+    .q-bar-fill[data-tone="warn"]{background:var(--ag-warn)}
+    .q-bar-fill[data-tone="danger"]{background:var(--ag-danger)}
+    .q-empty{font-size:var(--ag-fs-meta);color:var(--ag-text-muted);padding:8px 0;line-height:1.5}
+    .ak-stats-val-warn{color:var(--ag-warn)!important}
+    .ak-stats-val-danger{color:var(--ag-danger)!important}
+    .ak-form{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+    .ak-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+    .ak-lbl{font-size:var(--ag-fs-meta);color:var(--ag-text-muted);white-space:nowrap}
+    .ak-input{
+      width:100%;height:28px;padding:0 9px;border-radius:var(--ag-radius-md);
+      border:1px solid var(--ag-border);background:var(--ag-well);color:var(--ag-text-primary);
+      font-family:var(--ag-font-mono);font-size:var(--ag-fs-body);font-variant-numeric:tabular-nums;outline:none;
+      transition:border-color .14s ease;
+    }
+    .ak-input:focus{border-color:var(--ag-accent)}
+    .ak-actions{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:10px;padding-top:9px;border-top:1px solid var(--ag-hairline)}
+    .ak-actions-left{display:inline-flex;align-items:center;gap:5px}
+    .ak-btn-primary{
+      height:25px;padding:0 12px;border-radius:var(--ag-radius-full);
+      background:var(--ag-accent);color:#ffffff;font-size:var(--ag-fs-meta);font-weight:var(--ag-w-semibold);
+      transition:filter .12s ease;
+    }
+    .ak-btn-primary:hover{filter:brightness(1.08)}
+    .ak-btn-ghost{
+      height:25px;padding:0 9px;border-radius:var(--ag-radius-full);
+      border:1px solid var(--ag-border);color:var(--ag-text-secondary);font-size:var(--ag-fs-meta);
+      transition:background-color .12s ease,color .12s ease;
+    }
+    .ak-btn-ghost:hover{background:var(--ag-toolbar-bg-hover);color:var(--ag-text-primary)}
+    .ak-meta{font-size:var(--ag-fs-meta);color:var(--ag-text-muted);margin-top:7px;line-height:1.45;font-variant-numeric:tabular-nums}
 
     .panel-header-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid var(--ag-hairline);padding-bottom:9px;margin-bottom:11px}
     .panel-title{display:flex;align-items:baseline;gap:6px;min-width:0}
@@ -766,21 +844,38 @@
     <span id="speed-hover-extra" class="sr-only"></span>
   </button>
 
-  <!-- 顶部基本单元 3: 累计 Token 用量 -->
+  <!-- 顶部基本单元 3: 弹药余量槽（账号订阅 5h/7d 短板配额 ⇄ API Key 实时倒扣余额，一槽双态） -->
+  <button id="badge-quota" class="ag-unit" type="button" hidden data-mode="subscription" data-tone="normal" aria-label="订阅配额与 API Key 余额" aria-describedby="context-tooltip" aria-expanded="false">
+    <span id="quota-ring-wrap" class="quota-ring-wrap" aria-hidden="true">
+      <svg id="quota-ring-svg" class="quota-ring-svg" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <circle class="quota-ring-track" cx="9" cy="9" r="6.5" fill="none" stroke-width="2"></circle>
+        <circle id="quota-ring-fill" class="quota-ring-fill" cx="9" cy="9" r="6.5" fill="none" stroke-width="2" stroke-linecap="butt" transform="rotate(-90 9 9)" stroke-dasharray="0 40.84"></circle>
+      </svg>
+    </span>
+    <span id="quota-key-icon" class="quota-key-icon" hidden aria-hidden="true">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="5.5" cy="10.5" r="3"></circle>
+        <path d="M7.7 8.3L13.5 2.5M11.2 4.8l1.8 1.8M13 3l1.5 1.5"></path>
+      </svg>
+    </span>
+    <span id="quota-amount">--</span>
+  </button>
+
+  <!-- 顶部基本单元 4: 累计 Token 用量 -->
   <button id="badge-tokens" class="ag-unit" type="button" aria-label="Token 用量一览" aria-describedby="context-tooltip" aria-expanded="false">
     <span class="token-fire-dot" aria-hidden="true"></span>
     <span id="token-amount">--</span>
     <span id="token-hover-extra" class="sr-only"></span>
   </button>
 
-  <!-- 顶部基本单元 4: 窄屏溢出菜单按钮（下拉箭头，避免与原生 ⋮ 并列混淆） -->
+  <!-- 顶部基本单元 5: 窄屏溢出菜单按钮（下拉箭头，避免与原生 ⋮ 并列混淆） -->
   <button id="badge-overflow" class="ag-unit" type="button" aria-label="更多统计指标" aria-haspopup="menu" aria-expanded="false">
     <svg class="overflow-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M4 6.25L8 10.25L12 6.25"></path>
     </svg>
   </button>
 
-  <!-- 三个胶囊共用的悬停信息气泡（标题 — 主值 — 明细） -->
+  <!-- 四个胶囊共用的悬停信息气泡（标题 — 主值 — 明细） -->
   <div id="context-tooltip" role="tooltip" data-visible="false" data-placement="bottom" data-anchor="context">
     <div id="ctx-tip-title" class="ctx-tip-title">上下文窗口</div>
     <div id="ctx-tip-pct" class="ctx-tip-pct">读取中…</div>
@@ -792,6 +887,10 @@
     <button id="overflow-speed-btn" class="overflow-item" type="button" role="menuitem">
       <span class="overflow-item-label"><span>输出速度</span></span>
       <span id="overflow-speed-val" class="overflow-item-val">-- tok/s</span>
+    </button>
+    <button id="overflow-quota-btn" class="overflow-item" type="button" role="menuitem" hidden>
+      <span class="overflow-item-label"><span id="overflow-quota-lbl">订阅配额</span></span>
+      <span id="overflow-quota-val" class="overflow-item-val">--</span>
     </button>
     <button id="overflow-tokens-btn" class="overflow-item" type="button" role="menuitem">
       <span class="overflow-item-label"><span class="token-fire-dot"></span><span>Token 用量一览</span></span>
@@ -806,6 +905,7 @@
         <h3 class="panel-title-text">当前会话上下文</h3><span id="v" class="sr-only">v${METER_VERSION}</span>
       </div>
       <div class="panel-header-actions">
+        <button id="panel-open-quota-btn" class="panel-icon-btn" type="button" hidden title="查看订阅配额或 API Key 余额设置">配额</button>
         <button id="theme-toggle" class="panel-icon-btn" type="button" aria-label="切换浅色/深色主题" title="当前：跟随宿主（点击切换：浅色 / 深色 / 自动）">自动</button>
         <button id="close" class="panel-icon-btn panel-close-btn" type="button" aria-label="收起详情"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
       </div>
@@ -926,6 +1026,59 @@
     </div>
   </section>
 
+  <!-- 弹出式面板 3: 订阅配额 / API Key 余额定锚轻量浮层 (#panel-quota, 356px) -->
+  <section id="panel-quota" class="ag-panel" hidden aria-label="订阅配额与 API Key 余额">
+    <div class="panel-header-bar">
+      <div class="panel-title">
+        <h3 id="panel-quota-title" class="panel-title-text">订阅配额水位</h3>
+        <span id="panel-quota-pill" class="key-pill pill-muted" hidden></span>
+      </div>
+      <div class="panel-header-actions">
+        <button id="quota-refresh-btn" class="panel-icon-btn" type="button" title="从宿主刷新最新配额状态">刷新</button>
+        <button id="close-quota" class="panel-icon-btn panel-close-btn" type="button" aria-label="收起配额详情"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
+      </div>
+    </div>
+
+    <div id="quota-view-sub">
+      <div id="quota-groups-list"></div>
+    </div>
+
+    <div id="quota-view-apikey" hidden>
+      <div id="ak-stats-wrap" class="key-stats" hidden>
+        <div class="key-stat">
+          <div class="key-stat-label">预估剩余</div>
+          <div id="ak-stat-rem" class="key-stat-val">—</div>
+        </div>
+        <div class="key-stat">
+          <div class="key-stat-label">校准后已扣</div>
+          <div id="ak-stat-spent" class="key-stat-val">$0.00</div>
+        </div>
+        <div class="key-stat">
+          <div class="key-stat-label">校准基准</div>
+          <div id="ak-stat-anchor" class="key-stat-val">—</div>
+        </div>
+      </div>
+      <div id="ak-calib-meta" class="ak-meta">按当前 API Key 尾号独立分槽记忆，每轮按官方标准单价实时倒扣。</div>
+      <div class="ak-form">
+        <label class="ak-field" for="ak-input-balance">
+          <span class="ak-lbl">当前基准余额 ($)</span>
+          <input id="ak-input-balance" class="ak-input" type="number" step="0.01" placeholder="如 97.08" />
+        </label>
+        <label class="ak-field" for="ak-input-warn">
+          <span class="ak-lbl">低额预警线 ($)</span>
+          <input id="ak-input-warn" class="ak-input" type="number" step="0.5" min="0" placeholder="默认 15" />
+        </label>
+      </div>
+      <div class="ak-actions">
+        <div class="ak-actions-left">
+          <button id="ak-clear-btn" class="ak-btn-ghost" type="button">清空基准</button>
+          <button id="ak-hide-btn" class="ak-btn-ghost" type="button" title="在顶栏隐藏此胶囊；后续可在「Token 用量一览」右上角重新唤出">顶栏隐藏</button>
+        </div>
+        <button id="ak-save-btn" class="ak-btn-primary" type="button">保存定锚</button>
+      </div>
+    </div>
+  </section>
+
   <!-- 弹出式面板 2: Token 用量一览 (#panel-tokens, 730px) -->
   <section id="panel-tokens" class="ag-panel" hidden aria-label="Token 用量一览">
     <div class="panel-header-bar">
@@ -933,6 +1086,7 @@
         <h3 id="panel-tokens-title" class="panel-title-text">Token 用量一览</h3>
       </div>
       <div class="panel-header-actions">
+        <button id="apikey-ledger-reopen" class="pricing-mode-pill" type="button" hidden title="打开 API Key 余额定锚与顶栏显示设置">KEY 余额</button>
         <button id="pricing-mode-toggle" class="pricing-mode-pill" type="button" data-mode="actual" title="点击切换 API 等值计价口径：发生日官方优惠实价 ⇄ 标准零售原价">优惠期实价</button>
         <button id="theme-toggle-tokens" class="panel-icon-btn" type="button" aria-label="切换浅色/深色主题" title="当前：跟随宿主（点击切换：浅色 / 深色 / 自动）">自动</button>
         <button id="close-tokens" class="panel-icon-btn panel-close-btn" type="button" aria-label="收起详情"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
@@ -1683,11 +1837,17 @@
   function syncNativeOverlayTheme() {
     try {
       if (typeof window === 'undefined') return;
+      if (window.electronNative?.customWindowControls === true) return;
       const isLight = resolveTheme() === 'light';
       const rootEl = document.body || document.documentElement;
       const cs = (rootEl && typeof window.getComputedStyle === 'function') ? window.getComputedStyle(rootEl) : null;
-      const bg = cs?.getPropertyValue?.('--background')?.trim() || (isLight ? '#FAFAFA' : '#131313');
-      const fg = cs?.getPropertyValue?.('--foreground')?.trim() || (isLight ? '#383A42' : '#FAFAFA');
+      const bg = cs?.getPropertyValue?.('--shell-canvas')?.trim()
+        || cs?.getPropertyValue?.('--shell')?.trim()
+        || cs?.getPropertyValue?.('--background')?.trim()
+        || (isLight ? '#FAFAFA' : '#131313');
+      const fg = cs?.getPropertyValue?.('--secondary-foreground')?.trim()
+        || cs?.getPropertyValue?.('--foreground')?.trim()
+        || (isLight ? '#383A42' : '#FAFAFA');
       const titlebar = findHostTitlebar();
       const tbRect = titlebar?.getBoundingClientRect ? titlebar.getBoundingClientRect() : null;
       const topMenuBarBottom = (tbRect && tbRect.height > 0 && tbRect.top >= 20) ? Math.round(tbRect.top) : 0;
@@ -2096,54 +2256,94 @@
     }
   }
 
-  // 动态计算右上角原生窗口控制区（Minimize / Maximize / Close）独占宽度（CSS px）
-  function computeWindowControlsWidth(topRight) {
+  function hasHostNativeWindowControlsReserve(topRight) {
+    try {
+      if (topRight?.querySelector?.('[data-testid="window-controls-reserve"]')) return true;
+      if (typeof document.querySelector === 'function') {
+        if (document.querySelector('[data-testid="window-controls-reserve"], [data-testid="legacy-window-controls-reserve"]')) {
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  // 动态计算右上角原生窗口控制区（Minimize / Maximize / Close）需额外补偿的宽度（CSS px）
+  // Antigravity v2.38+/v2.39+ 已原生渲染 [data-testid="window-controls-reserve"] 并通过 ResizeObserver 维护 --right-cluster-width，此时严禁重复补留白或覆写变量
+  function computeWindowControlsReserve(topRight) {
     try {
       const plat = (typeof navigator !== 'undefined' && navigator.platform) || '';
-      if (/^Mac|iPhone|iPad/i.test(plat)) return 0;
+      if (/^Mac|iPhone|iPad/i.test(plat)) {
+        return { addWidth: 0, totalWidth: 0, nativeManaged: true };
+      }
+      if (hasHostNativeWindowControlsReserve(topRight)) {
+        return { addWidth: 0, totalWidth: 0, nativeManaged: true };
+      }
       if (topRight?.getBoundingClientRect) {
         const tr = topRight.getBoundingClientRect();
-        // 若顶部已单独渲染菜单栏（top >= 20，如 v2.30+ 35px 菜单栏），则 40px 工具栏不在窗口顶边，无需重复留白
-        if (tr.height > 0 && tr.top >= 20) return 0;
+        // 若顶部已单独渲染菜单栏（top >= 20，如 v2.30+ 30~35px 菜单栏），则 40px 工具栏不在窗口顶边，无需重复留白
+        if (tr.height > 0 && tr.top >= 20) {
+          return { addWidth: 0, totalWidth: 0, nativeManaged: false };
+        }
       }
       const titlebar = findHostTitlebar();
       if (titlebar?.getBoundingClientRect) {
         const tb = titlebar.getBoundingClientRect();
-        if (tb.height > 0 && tb.top >= 20) return 0;
+        if (tb.height > 0 && tb.top >= 20) {
+          return { addWidth: 0, totalWidth: 0, nativeManaged: false };
+        }
       }
       const vw = (typeof window !== 'undefined' && window.innerWidth) || 0;
+      let rawCssWidth = 0;
       // 优先 1: 标准 WCO 接口 navigator.windowControlsOverlay
       const wco = typeof navigator !== 'undefined' ? navigator.windowControlsOverlay : null;
       if (wco?.visible && typeof wco.getTitlebarAreaRect === 'function') {
         const rect = wco.getTitlebarAreaRect();
         if (rect && rect.width > 0 && vw > 0 && rect.width < vw) {
-          return Math.max(0, Math.ceil(vw - rect.right));
+          rawCssWidth = Math.max(0, Math.ceil(vw - rect.right));
         }
       }
-      // 优先 2: 根据 Electron titleBarOverlay 几何规格（Windows 3 颗原生控制按钮共 138 OS DIP）与实时缩放比动态换算
-      let zoomFactor = 1;
-      if (typeof window !== 'undefined') {
-        const nativeZoom = window.electronNative?.getZoomLevel?.();
-        if (typeof nativeZoom === 'number' && nativeZoom >= 0.25 && nativeZoom <= 5) {
-          zoomFactor = nativeZoom;
-        } else if (window.outerWidth > 0 && window.innerWidth > 0 && !(window.outerWidth === 160 && window.outerHeight === 28)) {
-          const ratio = window.outerWidth / window.innerWidth;
-          if (ratio >= 0.5 && ratio <= 5) zoomFactor = ratio;
+      // 优先 2: 根据宿主 customWindowControls（96px）或 Electron titleBarOverlay（138 OS DIP）与实时缩放比动态换算
+      if (rawCssWidth <= 0) {
+        const isCustomControls = typeof window !== 'undefined' && window.electronNative?.customWindowControls === true;
+        const baseDipWidth = isCustomControls ? 104 : 138;
+        let zoomFactor = 1;
+        if (!isCustomControls && typeof window !== 'undefined') {
+          const nativeZoom = window.electronNative?.getZoomLevel?.();
+          if (typeof nativeZoom === 'number' && nativeZoom >= 0.25 && nativeZoom <= 5) {
+            zoomFactor = nativeZoom;
+          } else if (window.outerWidth > 0 && window.innerWidth > 0 && !(window.outerWidth === 160 && window.outerHeight === 28)) {
+            const ratio = window.outerWidth / window.innerWidth;
+            if (ratio >= 0.5 && ratio <= 5) zoomFactor = ratio;
+          }
         }
+        rawCssWidth = Math.ceil(baseDipWidth / zoomFactor);
       }
-      const rawCssWidth = Math.ceil(138 / zoomFactor);
       let existingSpacerWidth = 0;
       if (topRight?.querySelectorAll) {
         const spacers = topRight.querySelectorAll('div[aria-hidden="true"]');
         for (const sp of spacers) {
-          if (sp.id !== 'ag-wco-spacer' && sp.getBoundingClientRect) {
+          if (
+            sp.id !== 'ag-wco-spacer' &&
+            sp.getAttribute?.('data-testid') !== 'right-cluster-fade' &&
+            sp.getBoundingClientRect
+          ) {
+            const pos = (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function')
+              ? window.getComputedStyle(sp).position
+              : '';
+            if (pos === 'absolute' || pos === 'fixed') continue;
             existingSpacerWidth += Math.round(sp.getBoundingClientRect().width || parseFloat(sp.style?.width) || 0);
           }
         }
       }
-      return Math.max(0, rawCssWidth - existingSpacerWidth);
+      const addWidth = Math.max(0, rawCssWidth - existingSpacerWidth);
+      return {
+        addWidth,
+        totalWidth: existingSpacerWidth + addWidth,
+        nativeManaged: false
+      };
     } catch {
-      return 98;
+      return { addWidth: 98, totalWidth: 98, nativeManaged: false };
     }
   }
 
@@ -2151,9 +2351,9 @@
     if (state.disposed) return;
     try {
       const topRight = findTopRightCluster();
-      const wcoWidth = computeWindowControlsWidth(topRight);
+      const { addWidth: wcoWidth, totalWidth: totalWcoWidth, nativeManaged } = computeWindowControlsReserve(topRight);
       let spacer = typeof document.getElementById === 'function' ? document.getElementById('ag-wco-spacer') : null;
-      if (topRight && wcoWidth > 0 && typeof document.createElement === 'function') {
+      if (!nativeManaged && topRight && wcoWidth > 0 && typeof document.createElement === 'function') {
         if (!spacer || spacer.parentElement !== topRight) {
           spacer?.remove?.();
           spacer = document.createElement('div');
@@ -2166,7 +2366,7 @@
           spacer.style.cssText = targetCss;
         }
       } else if (spacer) {
-        // 工具栏簇消失 / 下移（top >= 20）或无需留白时，无条件清理孤儿留白节点
+        // 宿主已原生管理 window-controls-reserve / 工具栏簇消失 / 下移（top >= 20）时，无条件清理旧留白节点
         spacer.remove?.();
       }
 
@@ -2177,37 +2377,46 @@
           styleEl.id = 'ag-topbar-host-fix';
           document.head.appendChild(styleEl);
         }
-        const cssText = [
-          '[data-aux-pane-focus-scope="true"] > div[data-active-tab-id] {',
-          '  padding-right: calc(var(--right-cluster-width, 140px) - 4px) !important;',
-          '}',
+        const cssRules = [
           '[data-testid="pane-titlebar-toolbar"][data-reveal-on-hover]:has(#ag-context-meter) {',
           '  opacity: 1 !important;',
           '  pointer-events: auto !important;',
           '  position: static !important;',
           '  background: transparent !important;',
           '}',
-          wcoWidth > 0 ? [
-            `.agy-layout-vars, [data-testid="pane-titlebar-toolbar"] { --right-cluster-width: ${44 + wcoWidth}px !important; }`,
-            '[class*="@container/titlebar"],',
-            '[data-aux-pane-focus-scope="true"] > div[data-active-tab-id],',
-            'div[role="navigation"][aria-label] > div.shrink-0:first-child {',
-            '  -webkit-app-region: drag;',
-            '}',
-            '[class*="@container/titlebar"] button,',
-            '[class*="@container/titlebar"] a,',
-            '[class*="@container/titlebar"] input,',
-            '[class*="@container/titlebar"] [role="button"],',
-            '[data-testid="pane-titlebar-toolbar"] > *,',
-            '[data-aux-pane-focus-scope="true"] > div[data-active-tab-id] button,',
-            '[data-aux-pane-focus-scope="true"] > div[data-active-tab-id] [data-tab-id],',
-            'div[role="navigation"][aria-label] > div.shrink-0:first-child button,',
-            'div[role="navigation"][aria-label] > div.shrink-0:first-child a,',
-            '#ag-context-meter {',
-            '  -webkit-app-region: no-drag;',
+          '#ag-context-meter {',
+          '  -webkit-app-region: no-drag;',
+          '}'
+        ];
+        if (!nativeManaged) {
+          cssRules.unshift(
+            '[data-aux-pane-focus-scope="true"] > div[data-active-tab-id] {',
+            '  padding-right: calc(var(--right-cluster-width, 140px) - 4px) !important;',
             '}'
-          ].join('\n') : ''
-        ].join('\n');
+          );
+          if (totalWcoWidth > 0) {
+            cssRules.push(
+              `.agy-layout-vars, [data-testid="pane-titlebar-toolbar"] { --right-cluster-width: ${44 + totalWcoWidth}px !important; }`,
+              '[class*="@container/titlebar"],',
+              '[data-aux-pane-focus-scope="true"] > div[data-active-tab-id],',
+              'div[role="navigation"][aria-label] > div.shrink-0:first-child {',
+              '  -webkit-app-region: drag;',
+              '}',
+              '[class*="@container/titlebar"] button,',
+              '[class*="@container/titlebar"] a,',
+              '[class*="@container/titlebar"] input,',
+              '[class*="@container/titlebar"] [role="button"],',
+              '[data-testid="pane-titlebar-toolbar"] > *,',
+              '[data-aux-pane-focus-scope="true"] > div[data-active-tab-id] button,',
+              '[data-aux-pane-focus-scope="true"] > div[data-active-tab-id] [data-tab-id],',
+              'div[role="navigation"][aria-label] > div.shrink-0:first-child button,',
+              'div[role="navigation"][aria-label] > div.shrink-0:first-child a {',
+              '  -webkit-app-region: no-drag;',
+              '}'
+            );
+          }
+        }
+        const cssText = cssRules.join('\n');
         if (styleEl.textContent !== cssText) {
           styleEl.textContent = cssText;
         }
@@ -2373,7 +2582,7 @@
           const rightGroup = host.parentElement;
           if (rightGroup && rightGroup !== titlebar) {
             const auxOpen = typeof document.querySelector === 'function'
-              && !!document.querySelector('[data-testid="aux-pane-sash"]');
+              && !!document.querySelector('[data-testid="side-panel-sash"], [data-testid="aux-pane-sash"], .agy-sheet[data-side-panel-docked="true"]');
             const root = typeof document.querySelector === 'function'
               ? document.querySelector('div.h-screen.w-screen, .agy-shell')
               : null;
@@ -2382,8 +2591,13 @@
               rightPad = 8;
             } else if (rightClusterVar) {
               rightPad = Math.max(8, (parseFloat(rightClusterVar) || 44) - 4);
-            } else if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-              rightPad = parseFloat(window.getComputedStyle(rightGroup).paddingRight) || 0;
+            } else {
+              const computedPad = (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function')
+                ? (parseFloat(window.getComputedStyle(rightGroup).paddingRight) || 0)
+                : 0;
+              const topRight = findTopRightCluster();
+              const topRightW = topRight?.getBoundingClientRect ? (topRight.getBoundingClientRect().width || 0) : 0;
+              rightPad = Math.max(8, computedPad, topRightW > 0 ? Math.ceil(topRightW + 4) : 0);
             }
             if (rightGroup.children) {
               let sum = 0;
@@ -2427,6 +2641,7 @@
       }
       syncContextBadgeText();
       syncSpeedBadgeText();
+      syncQuotaBadgeText();
     }
   }
 
@@ -2453,12 +2668,13 @@
     }
   }
 
-  // 三个顶栏胶囊共用的悬停气泡：空间足够时优先在胶囊上方，顶部空间不足时自动翻转至下方，左右防裁切
-  const TOOLTIP_ANCHORS = { context: 'badge', speed: 'badge-speed', tokens: 'badge-tokens' };
+  // 四个顶栏胶囊共用的悬停气泡：空间足够时优先在胶囊上方，顶部空间不足时自动翻转至下方，左右防裁切
+  const TOOLTIP_ANCHORS = { context: 'badge', speed: 'badge-speed', quota: 'badge-quota', tokens: 'badge-tokens' };
   let tooltipAnchor = 'context';
   const tooltipContent = {
     context: { title: '上下文窗口', pct: '读取中…', detail: '' },
     speed: { title: '输出速度', pct: '等待模型输出', detail: '' },
+    quota: { title: '订阅配额', pct: '读取中…', detail: '' },
     tokens: { title: 'Token 用量', pct: '读取中…', detail: '' }
   };
 
@@ -2632,6 +2848,7 @@
 
       placePanel(el('panel'), 450);
       placePanel(el('panel-tokens'), 730);
+      placePanel(el('panel-quota'), 356);
       placePanel(el('overflow-menu'), 220);
       positionColorPickerPopover();
     } catch {}
@@ -2677,15 +2894,17 @@
   }
 
   function isAnyPanelOpen() {
-    return !el('panel').hidden || !el('panel-tokens').hidden;
+    return !el('panel').hidden || !el('panel-tokens').hidden || Boolean(el('panel-quota') && !el('panel-quota').hidden);
   }
 
   function showPanel(target) {
     const pContext = el('panel');
     const pTokens = el('panel-tokens');
+    const pQuota = el('panel-quota');
     const pOverflow = el('overflow-menu');
     const bContext = el('badge');
     const bSpeed = el('badge-speed');
+    const bQuota = el('badge-quota');
     const bTokens = el('badge-tokens');
     const bOverflow = el('badge-overflow');
 
@@ -2697,30 +2916,54 @@
       hideContextTooltip();
       closeColorPicker();
       pContext.hidden = true;
+      if (pQuota) pQuota.hidden = true;
       pTokens.hidden = false;
       bContext.setAttribute('aria-expanded', 'false');
       bSpeed?.setAttribute('aria-expanded', 'false');
+      bQuota?.setAttribute('aria-expanded', 'false');
       bTokens.setAttribute('aria-expanded', 'true');
       syncHostStackingElevation(true);
       positionFloatingPanels();
       void syncTokenHistoryFromHost();
       renderActiveHeatView(true);
+    } else if (target === 'quota') {
+      dismissNativeOverlappingPanels();
+      hideContextTooltip();
+      closeColorPicker();
+      pContext.hidden = true;
+      pTokens.hidden = true;
+      if (pQuota) pQuota.hidden = false;
+      bContext.setAttribute('aria-expanded', 'false');
+      bSpeed?.setAttribute('aria-expanded', 'false');
+      bQuota?.setAttribute('aria-expanded', 'true');
+      bTokens.setAttribute('aria-expanded', 'false');
+      populateApiKeyInputsFromActiveSlot();
+      renderQuotaCapsuleAndPanel(true);
+      syncHostStackingElevation(true);
+      positionFloatingPanels();
+      if (!quotaHostState.apiKeyStatus?.active && typeof window !== 'undefined' && typeof window.contextMeterAPI?.getQuotaStatus === 'function') {
+        void syncQuotaStatus(false);
+      }
     } else if (target === 'context') {
       dismissNativeOverlappingPanels();
       hideContextTooltip();
       closeColorPicker();
       pTokens.hidden = true;
+      if (pQuota) pQuota.hidden = true;
       pContext.hidden = false;
       bContext.setAttribute('aria-expanded', 'true');
       bSpeed?.setAttribute('aria-expanded', 'true');
+      bQuota?.setAttribute('aria-expanded', 'false');
       bTokens.setAttribute('aria-expanded', 'false');
       syncHostStackingElevation(true);
       positionFloatingPanels();
     } else {
       pContext.hidden = true;
       pTokens.hidden = true;
+      if (pQuota) pQuota.hidden = true;
       bContext.setAttribute('aria-expanded', 'false');
       bSpeed?.setAttribute('aria-expanded', 'false');
+      bQuota?.setAttribute('aria-expanded', 'false');
       bTokens.setAttribute('aria-expanded', 'false');
       closeColorPicker();
       hidePopover();
@@ -2732,7 +2975,7 @@
     if (!open) {
       showPanel('none');
     } else {
-      showPanel(tab === 'tokens' ? 'tokens' : 'context');
+      showPanel(tab === 'tokens' ? 'tokens' : (tab === 'quota' ? 'quota' : 'context'));
     }
   }
 
@@ -2744,6 +2987,12 @@
   function toggleTokens() {
     if (!el('panel-tokens').hidden) showPanel('none');
     else showPanel('tokens');
+  }
+
+  function toggleQuota() {
+    const pQuota = el('panel-quota');
+    if (pQuota && !pQuota.hidden) showPanel('none');
+    else showPanel('quota');
   }
 
   function toggleOverflowMenu() {
@@ -2761,12 +3010,38 @@
 
   el('badge').addEventListener('click', toggleContext);
   el('badge-speed')?.addEventListener('click', toggleContext);
+  el('badge-quota')?.addEventListener('click', toggleQuota);
   el('badge-tokens').addEventListener('click', toggleTokens);
   el('badge-overflow')?.addEventListener('click', toggleOverflowMenu);
   el('overflow-speed-btn')?.addEventListener('click', () => showPanel('context'));
+  el('overflow-quota-btn')?.addEventListener('click', () => showPanel('quota'));
   el('overflow-tokens-btn')?.addEventListener('click', () => showPanel('tokens'));
+  el('apikey-ledger-reopen')?.addEventListener('click', () => {
+    setActiveApiKeyHidden(false);
+    showPanel('quota');
+  });
+  el('panel-open-quota-btn')?.addEventListener('click', () => {
+    if (quotaHostState.apiKeyStatus?.active) setActiveApiKeyHidden(false);
+    showPanel('quota');
+  });
   el('close').addEventListener('click', () => showPanel('none'));
   el('close-tokens')?.addEventListener('click', () => showPanel('none'));
+  el('close-quota')?.addEventListener('click', () => showPanel('none'));
+  el('quota-refresh-btn')?.addEventListener('click', () => { void syncQuotaStatus(true); });
+  el('ak-save-btn')?.addEventListener('click', () => saveApiKeyAnchorFromForm());
+  el('ak-clear-btn')?.addEventListener('click', () => clearActiveApiKeyAnchor());
+  el('ak-hide-btn')?.addEventListener('click', () => {
+    setActiveApiKeyHidden(true);
+    showPanel('none');
+  });
+  for (const inputId of ['ak-input-balance', 'ak-input-warn']) {
+    el(inputId)?.addEventListener('keydown', e => {
+      if (e?.key === 'Enter') {
+        e.preventDefault?.();
+        saveApiKeyAnchorFromForm();
+      }
+    });
+  }
 
   // 三个胶囊共用的悬停与键盘聚焦气泡（面板打开时不通过悬停误切，必须通过显式左键点击切换）
   for (const [kind, id] of Object.entries(TOOLTIP_ANCHORS)) {
@@ -2787,6 +3062,7 @@
   el('badge').addEventListener('contextmenu', e => { e.preventDefault(); cycleTheme(); });
   el('badge-tokens').addEventListener('contextmenu', e => { e.preventDefault(); cycleTheme(); });
   el('badge-speed')?.addEventListener('contextmenu', e => { e.preventDefault(); cycleTheme(); });
+  el('badge-quota')?.addEventListener('contextmenu', e => { e.preventDefault(); cycleTheme(); });
 
   // 折叠区: 会话构成与诊断明细
   const btnDetails = el('btn-toggle-details');
@@ -3616,8 +3892,621 @@
     renderTopSessions();
     computeTimelineWindow();
     renderActiveHeatView(true);
+    hasConfirmedTokenHistory = true;
+    markLiveSessionSyncedToDisk();
+    reconcileActiveApiKeySpend();
+    renderQuotaCapsuleAndPanel(false);
     if (state.route) render();
     return true;
+  }
+
+  // =========================================================================
+  // 模块 4.5: 弹药余量槽（账号订阅 5h/7d 短板配额 ⇄ 按尾号隔离的 API Key 实时倒扣余额）
+  // =========================================================================
+  const APIKEY_LEDGER_STORAGE_KEY = 'ag_apikey_ledgers_v2';
+  let hasConfirmedTokenHistory = false;
+  let apiKeyLedgerStore = { lastActiveMode: '', slots: {} };
+
+  function normalizeLoadedLedgerStore(rawObj) {
+    if (!rawObj || typeof rawObj !== 'object') return { lastActiveMode: '', slots: {} };
+    if (rawObj.slots && typeof rawObj.slots === 'object') {
+      return {
+        lastActiveMode: typeof rawObj.lastActiveMode === 'string' ? rawObj.lastActiveMode : '',
+        slots: { ...rawObj.slots }
+      };
+    }
+    return { lastActiveMode: '', slots: { ...rawObj } };
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(APIKEY_LEDGER_STORAGE_KEY) || localStorage.getItem('ag_apikey_ledgers_v1');
+      if (raw) {
+        apiKeyLedgerStore = normalizeLoadedLedgerStore(JSON.parse(raw));
+      }
+    }
+  } catch {}
+
+  function persistApiKeyLedgers() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(APIKEY_LEDGER_STORAGE_KEY, JSON.stringify(apiKeyLedgerStore));
+      }
+    } catch {}
+    try {
+      if (typeof window !== 'undefined' && typeof window.contextMeterAPI?.saveApiKeyLedgers === 'function') {
+        void window.contextMeterAPI.saveApiKeyLedgers(apiKeyLedgerStore);
+      }
+    } catch {}
+  }
+
+  const quotaHostState = {
+    loaded: false,
+    busy: false,
+    lastSyncAt: 0,
+    apiKeyStatus: null,
+    quotaSummary: null,
+    userTier: null,
+    error: ''
+  };
+  const routePollBaselineCost = new Map();
+  let formBoundSlotId = '';
+  let lastQuotaPillWideText = '';
+  let lastQuotaPillCompactText = '';
+
+  function getCurrentLiveSessionStandardCostUSD() {
+    if (!state.route || state.sessionSteps.size === 0 || typeof calculateSessionCost !== 'function') {
+      return 0;
+    }
+    const turns = Array.from(state.sessionSteps.values());
+    const res = calculateSessionCost(turns, {
+      pricingMode: 'standard',
+      cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
+    });
+    return Math.max(0, Number(res?.totalCostUSD) || 0);
+  }
+
+  function markLiveSessionSyncedToDisk() {
+    if (state.route) {
+      routePollBaselineCost.set(state.route, getCurrentLiveSessionStandardCostUSD());
+    }
+  }
+
+  function getUnarchivedLiveDeltaUSD() {
+    if (!state.route || state.sessionSteps.size === 0) return 0;
+    const curLive = getCurrentLiveSessionStandardCostUSD();
+    const rollups = ANTIGRAVITY_TOKEN_DATA.sessionRollups;
+    const isChildSession = Boolean(ANTIGRAVITY_TOKEN_DATA.childToRoot?.[state.route]);
+    if (rollups && typeof rollups === 'object' && !isChildSession) {
+      const archivedOwnRetail = Math.max(0, Number(rollups[state.route]?.ownRetailCostUSD) || 0);
+      return Math.max(0, curLive - archivedOwnRetail);
+    }
+    const baseLive = routePollBaselineCost.has(state.route)
+      ? (Number(routePollBaselineCost.get(state.route)) || 0)
+      : 0;
+    return Math.max(0, curLive - baseLive);
+  }
+
+  function getEffectiveStandardCostSinceDate(sinceDate) {
+    const diskCost = typeof computeStandardCostSinceDate === 'function'
+      ? computeStandardCostSinceDate(ANTIGRAVITY_TOKEN_DATA.dailyMap, sinceDate, {
+          cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
+        })
+      : 0;
+    return diskCost + getUnarchivedLiveDeltaUSD();
+  }
+
+  function getActiveApiKeySlot() {
+    if (typeof resolveApiKeySlotId === 'function') {
+      return resolveApiKeySlotId(quotaHostState.apiKeyStatus);
+    }
+    return { slotId: 'default', suffix: '', displayMask: '当前 Key' };
+  }
+
+  function reconcileActiveApiKeySpend() {
+    if (!quotaHostState.loaded || quotaHostState.apiKeyStatus?.statusUnknown) return;
+    if (!quotaHostState.apiKeyStatus?.active) {
+      if (apiKeyLedgerStore.lastActiveMode !== 'subscription') {
+        apiKeyLedgerStore.lastActiveMode = 'subscription';
+        persistApiKeyLedgers();
+      }
+      return;
+    }
+    if (!hasConfirmedTokenHistory) return;
+
+    const slot = getActiveApiKeySlot();
+    const modeTag = `apikey:${slot.slotId}`;
+    const entry = apiKeyLedgerStore.slots[slot.slotId];
+    const todayStr = formatLocalYmd(new Date());
+    let mutated = false;
+
+    if (entry && entry.anchorBalanceUSD != null && Number.isFinite(Number(entry.anchorBalanceUSD))) {
+      if (entry.pendingBaseline) {
+        entry.cursorDate = entry.cursorDate || todayStr;
+        entry.cursorCostUSD = Number(getEffectiveStandardCostSinceDate(entry.cursorDate).toFixed(6));
+        entry.pendingBaseline = false;
+        mutated = true;
+      } else if (apiKeyLedgerStore.lastActiveMode && apiKeyLedgerStore.lastActiveMode !== modeTag) {
+        // 从订阅模式或其他 Key 切回本 Key：重锚游标水位，不把中间其他模式产生的消耗算到本 Key 头上
+        entry.cursorDate = todayStr;
+        entry.cursorCostUSD = Number(getEffectiveStandardCostSinceDate(todayStr).toFixed(6));
+        mutated = true;
+      } else {
+        const since = entry.cursorDate || entry.anchorDate || todayStr;
+        const nowCost = getEffectiveStandardCostSinceDate(since);
+        const prevCursor = Math.max(0, Number(entry.cursorCostUSD) || 0);
+        if (typeof entry.spentUSD !== 'number' || !Number.isFinite(entry.spentUSD)) {
+          const base = Math.max(0, Number(entry.baselineCostUSD) || 0);
+          entry.spentUSD = Number(Math.max(0, nowCost - base).toFixed(6));
+          entry.cursorDate = since;
+          entry.cursorCostUSD = Number(nowCost.toFixed(6));
+          mutated = true;
+        } else if (nowCost > prevCursor + 1e-6) {
+          entry.spentUSD = Number((entry.spentUSD + (nowCost - prevCursor)).toFixed(6));
+          entry.cursorCostUSD = Number(nowCost.toFixed(6));
+          mutated = true;
+        }
+      }
+    }
+
+    if (apiKeyLedgerStore.lastActiveMode !== modeTag) {
+      apiKeyLedgerStore.lastActiveMode = modeTag;
+      mutated = true;
+    }
+    if (mutated) persistApiKeyLedgers();
+  }
+
+  function populateApiKeyInputsFromActiveSlot() {
+    const slot = getActiveApiKeySlot();
+    formBoundSlotId = slot.slotId;
+    const entry = apiKeyLedgerStore.slots[slot.slotId] || null;
+    const bInput = el('ak-input-balance');
+    const wInput = el('ak-input-warn');
+    if (bInput) {
+      bInput.value = (entry && entry.anchorBalanceUSD != null && Number.isFinite(Number(entry.anchorBalanceUSD)))
+        ? String(entry.anchorBalanceUSD)
+        : '';
+    }
+    if (wInput) {
+      wInput.value = (entry && entry.warnThresholdUSD != null && Number.isFinite(Number(entry.warnThresholdUSD)))
+        ? String(entry.warnThresholdUSD)
+        : '15';
+    }
+  }
+
+  function saveApiKeyAnchorValue(balanceValue, warnValue) {
+    const slot = getActiveApiKeySlot();
+    const cleanBalStr = String(balanceValue ?? '').trim();
+    if (!cleanBalStr || !Number.isFinite(Number(cleanBalStr))) {
+      return false;
+    }
+    const anchorBalanceUSD = Number(Number(cleanBalStr).toFixed(4));
+    const cleanWarnStr = String(warnValue ?? '').trim();
+    const warnThresholdUSD = (cleanWarnStr !== '' && Number.isFinite(Number(cleanWarnStr)))
+      ? Math.max(0, Number(Number(cleanWarnStr).toFixed(2)))
+      : 15;
+    const todayStr = formatLocalYmd(new Date());
+    const ready = hasConfirmedTokenHistory;
+    const cursorCostUSD = ready ? Number(getEffectiveStandardCostSinceDate(todayStr).toFixed(6)) : 0;
+    apiKeyLedgerStore.slots[slot.slotId] = {
+      anchorBalanceUSD,
+      warnThresholdUSD,
+      spentUSD: 0,
+      cursorDate: todayStr,
+      cursorCostUSD,
+      pendingBaseline: !ready,
+      anchorDate: todayStr,
+      anchorAt: Date.now(),
+      hidden: false
+    };
+    if (quotaHostState.apiKeyStatus?.active) {
+      apiKeyLedgerStore.lastActiveMode = `apikey:${slot.slotId}`;
+    }
+    persistApiKeyLedgers();
+    populateApiKeyInputsFromActiveSlot();
+    renderQuotaCapsuleAndPanel(true);
+    if (!ready) void syncTokenHistoryFromHost(false);
+    return true;
+  }
+
+  function saveApiKeyAnchorFromForm() {
+    const bInput = el('ak-input-balance');
+    const wInput = el('ak-input-warn');
+    const rawBal = String(bInput?.value ?? '').trim();
+    if (bInput?.validity?.badInput || !rawBal || !Number.isFinite(Number(rawBal))) {
+      const calibMeta = el('ak-calib-meta');
+      if (calibMeta) {
+        calibMeta.textContent = '请输入有效的数字金额；如需清除已存定锚请点击「清空基准」。';
+      }
+      return false;
+    }
+    return saveApiKeyAnchorValue(rawBal, wInput?.value ?? '15');
+  }
+
+  function clearActiveApiKeyAnchor() {
+    const slot = getActiveApiKeySlot();
+    const prevHidden = Boolean(apiKeyLedgerStore.slots[slot.slotId]?.hidden);
+    if (prevHidden) {
+      apiKeyLedgerStore.slots[slot.slotId] = { hidden: true };
+    } else {
+      delete apiKeyLedgerStore.slots[slot.slotId];
+    }
+    persistApiKeyLedgers();
+    populateApiKeyInputsFromActiveSlot();
+    renderQuotaCapsuleAndPanel(true);
+  }
+
+  function setActiveApiKeyHidden(hidden) {
+    const slot = getActiveApiKeySlot();
+    const cur = apiKeyLedgerStore.slots[slot.slotId] || {};
+    apiKeyLedgerStore.slots[slot.slotId] = { ...cur, hidden: Boolean(hidden) };
+    persistApiKeyLedgers();
+    renderQuotaCapsuleAndPanel(true);
+  }
+
+  function syncQuotaBadgeText() {
+    const amtEl = el('quota-amount');
+    if (!amtEl) return;
+    const nextText = state.layoutMode === 'compact'
+      ? (lastQuotaPillCompactText || lastQuotaPillWideText)
+      : lastQuotaPillWideText;
+    if (nextText && amtEl.textContent !== nextText) {
+      amtEl.textContent = nextText;
+    }
+  }
+
+  function renderQuotaCapsuleAndPanel(rebuildList = false) {
+    const badgeQuota = el('badge-quota');
+    const ringWrap = el('quota-ring-wrap');
+    const ringFill = el('quota-ring-fill');
+    const keyIcon = el('quota-key-icon');
+    const overQuotaBtn = el('overflow-quota-btn');
+    const overQuotaLbl = el('overflow-quota-lbl');
+    const overQuotaVal = el('overflow-quota-val');
+    const reopenBtn = el('apikey-ledger-reopen');
+    const panelOpenQuotaBtn = el('panel-open-quota-btn');
+    const tipEl = el('context-tooltip');
+    if (!badgeQuota) return;
+
+    reconcileActiveApiKeySpend();
+
+    const isApiKeyActive = Boolean(quotaHostState.apiKeyStatus?.active);
+    const pTitle = el('panel-quota-title');
+    const pPill = el('panel-quota-pill');
+    const pRefresh = el('quota-refresh-btn');
+    const viewSub = el('quota-view-sub');
+    const viewAk = el('quota-view-apikey');
+
+    if (isApiKeyActive) {
+      const slot = getActiveApiKeySlot();
+      if (formBoundSlotId !== slot.slotId) {
+        populateApiKeyInputsFromActiveSlot();
+      }
+      const entry = apiKeyLedgerStore.slots[slot.slotId] || null;
+      const evalRes = typeof evaluateApiKeyBalance === 'function'
+        ? evaluateApiKeyBalance(entry)
+        : { configured: false, hidden: false, warnUSD: 15, spentUSD: 0, remainingUSD: null, tone: 'muted', pillText: 'KEY', compactPillText: 'KEY' };
+
+      if (reopenBtn) reopenBtn.hidden = !evalRes.hidden;
+      if (panelOpenQuotaBtn) {
+        panelOpenQuotaBtn.hidden = false;
+        panelOpenQuotaBtn.textContent = 'KEY 余额';
+      }
+      if (ringWrap) ringWrap.hidden = true;
+      if (keyIcon) keyIcon.hidden = false;
+      badgeQuota.setAttribute('data-mode', 'apikey');
+      badgeQuota.setAttribute('data-tone', evalRes.tone || 'normal');
+      lastQuotaPillWideText = evalRes.pillText;
+      lastQuotaPillCompactText = evalRes.compactPillText;
+      syncQuotaBadgeText();
+      badgeQuota.hidden = Boolean(evalRes.hidden);
+
+      if (overQuotaBtn) {
+        overQuotaBtn.hidden = Boolean(evalRes.hidden);
+        if (overQuotaLbl) overQuotaLbl.textContent = `API Key (${slot.displayMask})`;
+        if (overQuotaVal) overQuotaVal.textContent = evalRes.pillText;
+      }
+
+      tipEl?.setAttribute('data-quota-tone', evalRes.tone || 'normal');
+      if (evalRes.configured) {
+        const anchorAtText = evalRes.anchorAt && typeof formatResetTimeZh === 'function'
+          ? formatResetTimeZh(new Date(evalRes.anchorAt).toISOString())
+          : evalRes.anchorDate;
+        setTooltipContent('quota', {
+          title: `API Key 余额锚点（${slot.displayMask}）`,
+          pct: `预估剩余 ${evalRes.pillText}（校准后已扣 $${evalRes.spentUSD.toFixed(2)}）`,
+          detail: `基准 $${evalRes.anchorUSD.toFixed(2)}${anchorAtText ? `（${anchorAtText}）` : ''} · 预警线 $${evalRes.warnUSD.toFixed(2)}`
+        });
+      } else {
+        setTooltipContent('quota', {
+          title: `API Key 模式（${slot.displayMask}）`,
+          pct: '点击设定基准余额或预算预警线',
+          detail: '按 Key 尾号自动分槽记忆，每轮按官方标准单价实时倒扣'
+        });
+      }
+
+      if (pTitle) pTitle.textContent = 'API Key 余额与预警';
+      if (pPill) {
+        pPill.textContent = slot.displayMask;
+        pPill.hidden = false;
+      }
+      if (pRefresh) pRefresh.hidden = true;
+      if (viewSub) viewSub.hidden = true;
+      if (viewAk) viewAk.hidden = false;
+
+      const statsWrap = el('ak-stats-wrap');
+      const statRem = el('ak-stat-rem');
+      const statSpent = el('ak-stat-spent');
+      const statAnchor = el('ak-stat-anchor');
+      const calibMeta = el('ak-calib-meta');
+      if (statsWrap) statsWrap.hidden = !evalRes.configured;
+      if (evalRes.configured) {
+        if (statRem) {
+          statRem.textContent = evalRes.pillText;
+          statRem.className = evalRes.tone === 'danger'
+            ? 'key-stat-val ak-stats-val-danger'
+            : (evalRes.tone === 'warn' ? 'key-stat-val ak-stats-val-warn' : 'key-stat-val');
+        }
+        if (statSpent) statSpent.textContent = `$${evalRes.spentUSD.toFixed(2)}`;
+        if (statAnchor) statAnchor.textContent = `$${evalRes.anchorUSD.toFixed(2)}`;
+        const tStr = evalRes.anchorAt && typeof formatResetTimeZh === 'function'
+          ? formatResetTimeZh(new Date(evalRes.anchorAt).toISOString())
+          : evalRes.anchorDate;
+        if (calibMeta) {
+          calibMeta.textContent = `校准于 ${tStr || '今日'} · 尾号 ${slot.displayMask} 独立账本（换 Key 自动切槽）`;
+        }
+      } else if (calibMeta) {
+        calibMeta.textContent = `当前激活 ${slot.displayMask} · 填入余额或预算上限后每轮按官方标准价实时倒扣；也可点击「顶栏隐藏」。`;
+      }
+      return;
+    }
+
+    if (reopenBtn) reopenBtn.hidden = true;
+    const currentModel = state.latest?.rawModel || state.latest?.model || '';
+    const normQuota = typeof normalizeQuotaSummary === 'function'
+      ? normalizeQuotaSummary(quotaHostState.quotaSummary, {
+          currentModel,
+          cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs,
+          nowMs: Date.now()
+        })
+      : { hasQuota: false, groups: [] };
+
+    if (!normQuota.hasQuota) {
+      badgeQuota.hidden = true;
+      if (overQuotaBtn) overQuotaBtn.hidden = true;
+      if (panelOpenQuotaBtn) panelOpenQuotaBtn.hidden = true;
+      if (!el('panel-quota')?.hidden) {
+        if (pTitle) pTitle.textContent = '订阅配额水位';
+        if (pPill) pPill.hidden = true;
+        if (pRefresh) pRefresh.hidden = false;
+        if (viewSub) viewSub.hidden = false;
+        if (viewAk) viewAk.hidden = true;
+        const listEl = el('quota-groups-list');
+        if (listEl) {
+          listEl.replaceChildren();
+          const emptyEl = document.createElement('div');
+          emptyEl.className = 'q-empty';
+          emptyEl.textContent = quotaHostState.busy ? '正在向宿主读取订阅配额…' : '当前未检测到可用的账号订阅配额信息。';
+          listEl.appendChild(emptyEl);
+        }
+      }
+      return;
+    }
+
+    if (ringWrap) ringWrap.hidden = false;
+    if (keyIcon) keyIcon.hidden = true;
+    badgeQuota.setAttribute('data-mode', 'subscription');
+    badgeQuota.setAttribute('data-tone', normQuota.tone || 'normal');
+    if (ringFill) {
+      const usedLen = Math.max(0, Math.min(QUOTA_RING_CIRCUMFERENCE, normQuota.remainingFraction * QUOTA_RING_CIRCUMFERENCE));
+      ringFill.setAttribute('stroke-dasharray', `${usedLen.toFixed(2)} ${QUOTA_RING_CIRCUMFERENCE.toFixed(2)}`);
+    }
+    lastQuotaPillWideText = normQuota.pillText;
+    lastQuotaPillCompactText = normQuota.compactPillText;
+    syncQuotaBadgeText();
+    badgeQuota.hidden = false;
+
+    if (overQuotaBtn) {
+      overQuotaBtn.hidden = false;
+      if (overQuotaLbl) overQuotaLbl.textContent = '订阅配额';
+      if (overQuotaVal) overQuotaVal.textContent = normQuota.pillText;
+    }
+    if (panelOpenQuotaBtn) {
+      panelOpenQuotaBtn.hidden = false;
+      panelOpenQuotaBtn.textContent = '配额';
+    }
+
+    const ag = normQuota.activeGroup;
+    const tierName = quotaHostState.userTier?.name || ANTIGRAVITY_TOKEN_DATA.userTier?.name || '';
+    const pctParts = ag.buckets.map(b => `${b.shortLabel || b.fullLabel} ${b.remainingPct}%`);
+    const detailParts = ag.buckets
+      .filter(b => b.countdownSpaced)
+      .map(b => `${b.shortLabel || b.fullLabel}：${b.countdownSpaced} 后重置${b.resetTimeZh ? ` (${b.resetTimeZh.split(' ')[1] || b.resetTimeZh})` : ''}`);
+    tipEl?.setAttribute('data-quota-tone', normQuota.tone || 'normal');
+    setTooltipContent('quota', {
+      title: `${ag.displayName}${tierName ? ` · ${tierName}` : ''}`,
+      pct: pctParts.join(' · ') + ' 剩余',
+      detail: detailParts.join(' · ')
+    });
+
+    if (pTitle) pTitle.textContent = '订阅配额水位';
+    if (pPill) {
+      if (tierName) {
+        pPill.textContent = tierName;
+        pPill.hidden = false;
+      } else {
+        pPill.hidden = true;
+      }
+    }
+    if (pRefresh) {
+      pRefresh.hidden = false;
+      pRefresh.disabled = quotaHostState.busy;
+      pRefresh.textContent = quotaHostState.busy ? '刷新中' : '刷新';
+    }
+    if (viewSub) viewSub.hidden = false;
+    if (viewAk) viewAk.hidden = true;
+
+    const pQuota = el('panel-quota');
+    if ((rebuildList || (pQuota && !pQuota.hidden)) && el('quota-groups-list')) {
+      const listEl = el('quota-groups-list');
+      listEl.replaceChildren();
+      for (const grp of normQuota.groups) {
+        const gEl = document.createElement('div');
+        gEl.className = 'q-group';
+        const hdr = document.createElement('div');
+        hdr.className = 'q-group-hdr';
+        const nameWrap = document.createElement('span');
+        nameWrap.className = 'q-group-name';
+        if (ag && grp.groupId === ag.groupId) {
+          const dot = document.createElement('span');
+          dot.className = 'q-active-dot';
+          dot.title = '当前活动模型池';
+          nameWrap.appendChild(dot);
+        }
+        const nameTxt = document.createElement('span');
+        nameTxt.textContent = grp.displayName;
+        nameWrap.appendChild(nameTxt);
+        hdr.appendChild(nameWrap);
+        gEl.appendChild(hdr);
+
+        for (const b of grp.buckets) {
+          const bWrap = document.createElement('div');
+          bWrap.className = 'q-bucket';
+          const topRow = document.createElement('div');
+          topRow.className = 'q-bucket-top';
+          const lbl = document.createElement('span');
+          lbl.className = 'q-bucket-lbl';
+          const resetHint = b.countdownSpaced
+            ? ` · ${b.countdownSpaced} 后重置${b.resetTimeZh ? ` (${b.resetTimeZh})` : ''}`
+            : '';
+          lbl.textContent = `${b.fullLabel}${resetHint}`;
+          const pctSpan = document.createElement('span');
+          pctSpan.className = 'q-bucket-pct';
+          pctSpan.setAttribute('data-tone', b.tone);
+          pctSpan.textContent = `${b.remainingPct}% 剩余`;
+          topRow.appendChild(lbl);
+          topRow.appendChild(pctSpan);
+
+          const barTrack = document.createElement('div');
+          barTrack.className = 'q-bar-track';
+          const barFillEl = document.createElement('div');
+          barFillEl.className = 'q-bar-fill';
+          barFillEl.setAttribute('data-tone', b.tone);
+          barFillEl.style.width = `${Math.max(0, Math.min(100, b.remainingPct))}%`;
+          barTrack.appendChild(barFillEl);
+
+          bWrap.appendChild(topRow);
+          bWrap.appendChild(barTrack);
+          gEl.appendChild(bWrap);
+        }
+        listEl.appendChild(gEl);
+      }
+    }
+  }
+
+  function applyQuotaStatusPayload(payload) {
+    if (!payload || typeof payload !== 'object') return false;
+    quotaHostState.loaded = true;
+    quotaHostState.lastSyncAt = Date.now();
+    if (payload.ledgerStore && typeof payload.ledgerStore === 'object') {
+      const diskStore = normalizeLoadedLedgerStore(payload.ledgerStore);
+      if (Object.keys(diskStore.slots).length > 0 || diskStore.lastActiveMode) {
+        apiKeyLedgerStore = {
+          lastActiveMode: diskStore.lastActiveMode || apiKeyLedgerStore.lastActiveMode || '',
+          slots: { ...apiKeyLedgerStore.slots, ...diskStore.slots }
+        };
+      }
+    }
+    if (payload.apiKeyStatus && typeof payload.apiKeyStatus === 'object' && !payload.apiKeyStatus.statusUnknown) {
+      quotaHostState.apiKeyStatus = payload.apiKeyStatus;
+    }
+    if ('quotaSummary' in payload && (!payload.stale || payload.quotaSummary != null)) {
+      quotaHostState.quotaSummary = payload.quotaSummary;
+    }
+    if (payload.userTier) {
+      quotaHostState.userTier = payload.userTier;
+      ANTIGRAVITY_TOKEN_DATA.userTier = payload.userTier;
+    }
+    if (Array.isArray(payload.cascadeModelConfigs) && payload.cascadeModelConfigs.length > 0) {
+      ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs = payload.cascadeModelConfigs;
+    }
+    reconcileActiveApiKeySpend();
+    renderQuotaCapsuleAndPanel(true);
+    return true;
+  }
+
+  async function syncQuotaStatus(force = false) {
+    if (state.disposed || quotaHostState.busy) return;
+    quotaHostState.busy = true;
+    try {
+      if (typeof window !== 'undefined' && typeof window.contextMeterAPI?.getQuotaStatus === 'function') {
+        const res = await window.contextMeterAPI.getQuotaStatus(Boolean(force));
+        if (res?.ledgerStore && typeof res.ledgerStore === 'object') {
+          const diskStore = normalizeLoadedLedgerStore(res.ledgerStore);
+          if (Object.keys(diskStore.slots).length > 0 || diskStore.lastActiveMode) {
+            apiKeyLedgerStore = {
+              lastActiveMode: diskStore.lastActiveMode || apiKeyLedgerStore.lastActiveMode || '',
+              slots: { ...apiKeyLedgerStore.slots, ...diskStore.slots }
+            };
+          }
+        }
+        if (res?.ok) {
+          const data = typeof res.json === 'string' ? JSON.parse(res.json) : res.data;
+          if (data) {
+            applyQuotaStatusPayload(data);
+            quotaHostState.error = '';
+            return;
+          }
+        }
+      }
+      const csrf = typeof window !== 'undefined' ? window.__APP_CONFIG__?.csrfToken : '';
+      if (csrf && typeof fetch === 'function') {
+        const headers = {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-codeium-csrf-token': csrf
+        };
+        let apiKeyStatus = { active: false, hasSavedKey: false, supported: false, savedKeyLength: 0, savedKeySuffix: '' };
+        try {
+          const akResp = await fetch('/exa.language_server_pb.LanguageServerService/GetGeminiApiKeyStatus', {
+            method: 'POST',
+            headers,
+            body: '{}'
+          });
+          if (akResp.ok) {
+            const akJson = await akResp.json();
+            if (akJson && typeof akJson === 'object') {
+              apiKeyStatus = {
+                active: Boolean(akJson.active),
+                hasSavedKey: Boolean(akJson.hasSavedKey),
+                supported: akJson.supported !== false,
+                savedKeyLength: Math.max(0, Number(akJson.savedKeyLength) || 0),
+                savedKeySuffix: typeof akJson.savedKeySuffix === 'string' ? akJson.savedKeySuffix.trim() : ''
+              };
+            }
+          }
+        } catch {}
+        let quotaSummary = quotaHostState.quotaSummary;
+        if (!apiKeyStatus.active) {
+          const qResp = await fetch('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ forceRefresh: Boolean(force) })
+          });
+          if (qResp.ok) {
+            const qJson = await qResp.json();
+            quotaSummary = qJson?.response || qJson || null;
+          }
+        }
+        applyQuotaStatusPayload({ apiKeyStatus, quotaSummary });
+        quotaHostState.error = '';
+      }
+    } catch (e) {
+      quotaHostState.error = e?.message || '读取失败';
+    } finally {
+      quotaHostState.busy = false;
+      renderQuotaCapsuleAndPanel(false);
+    }
   }
 
   // 当前会话所属主会话（子代理 / swarm worker / btw 会话映射到根会话）
@@ -4754,6 +5643,8 @@
       setTooltipContent('speed', { title: '输出速度', pct: '等待模型输出', detail: '' });
     }
 
+    renderQuotaCapsuleAndPanel(false);
+
     if (el('key-summary')) {
       const keyBar = el('key-bar-fill');
       const keyBadge = el('key-badge');
@@ -5064,6 +5955,7 @@
         throw new Error('后台尚未就绪');
       }
       if (!data || generation !== state.generation || state.disposed) return;
+      const prevCount = state.count;
       const rows = data.generatorMetadata || [];
       state.count = rows.length ? offset + rows.length : 0;
       const todayKey = formatLocalYmd(new Date());
@@ -5115,6 +6007,18 @@
         }
       }
       state.requestAt = Date.now(); state.requestError = '';
+      if (prevCount === 0 && id && hasConfirmedTokenHistory && !routePollBaselineCost.has(id)) {
+        routePollBaselineCost.set(id, getCurrentLiveSessionStandardCostUSD());
+      }
+      if (
+        state.count > prevCount &&
+        !quotaHostState.apiKeyStatus?.active &&
+        typeof window !== 'undefined' &&
+        typeof window.contextMeterAPI?.getQuotaStatus === 'function' &&
+        Date.now() - quotaHostState.lastSyncAt > 8000
+      ) {
+        void syncQuotaStatus(false);
+      }
     } catch (e) { if (generation === state.generation && !state.disposed) state.requestError = e.name === 'AbortError' ? '读取超时' : e.message; }
     finally { clearTimeout(timeout); state.controllers.delete(controller); if (generation === state.generation && !state.disposed) { state.requestBusy = false; state.requestNext = Date.now() + (document.hidden ? 15000 : 3000); render(); } }
   }
@@ -5177,6 +6081,7 @@
   }
 
   let lastHistorySync = 0;
+  let lastQuotaSync = 0;
   function tick() {
     const id = route();
     if (id !== state.route) {
@@ -5191,7 +6096,18 @@
       lastHistorySync = Date.now();
       void syncTokenHistoryFromHost(false);
     }
+    if (
+      !document.hidden &&
+      typeof window !== 'undefined' &&
+      typeof window.contextMeterAPI?.getQuotaStatus === 'function' &&
+      Date.now() - lastQuotaSync > 45000
+    ) {
+      lastQuotaSync = Date.now();
+      void syncQuotaStatus(false);
+    }
   }
+
+  setTimeout(() => { if (!state.disposed) void syncQuotaStatus(false); }, 60);
 
   const timer = setInterval(tick, 500);
   globalThis.__AGContextMeter = {
@@ -5241,6 +6157,12 @@
       return applyTokenHistoryPayload(payload);
     },
     syncTokenHistoryForTest: force => syncTokenHistoryFromHost(force),
+    setQuotaStatusForTest: payload => applyQuotaStatusPayload(payload),
+    syncQuotaStatusForTest: force => syncQuotaStatus(force),
+    saveApiKeyAnchorForTest: (bal, warn) => saveApiKeyAnchorValue(bal, warn),
+    clearApiKeyAnchorForTest: () => clearActiveApiKeyAnchor(),
+    setApiKeyHiddenForTest: hidden => setActiveApiKeyHidden(hidden),
+    getApiKeyLedgersForTest: () => JSON.parse(JSON.stringify(apiKeyLedgerStore)),
     syncWcoForTest: () => syncWindowControlsOverlay(),
     getTokenHistorySnapshotForTest: () => JSON.parse(JSON.stringify(ANTIGRAVITY_TOKEN_DATA)),
     getSessionStepsForTest: () => Array.from(state.sessionSteps.entries()).map(([key, v]) => ({ key, ...v })),

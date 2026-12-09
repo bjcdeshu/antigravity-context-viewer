@@ -18,6 +18,7 @@ try {
 const {
   collectJsonAsync,
   collectTokenHistoryJsonAsync,
+  collectQuotaStatusJsonAsync,
   pollGeneratorMetadataJsonAsync
 } = require('./meter-collector');
 const {
@@ -74,19 +75,75 @@ ensureProxyEnvironment(process.env);
 exports.ensureProxyEnvironment = ensureProxyEnvironment;
 
 let cachedMeterSource = '';
-let cachedMeterVersion = '3.2.0';
+let cachedMeterMtimeKey = '';
+let cachedMeterVersion = '3.3.0';
 function getMeterSource(forceReload = false) {
-  if (cachedMeterSource && !forceReload) return cachedMeterSource;
   try {
-    const coreCode = fs.readFileSync(path.join(activeRuntimeRoot, 'meter-core.js'), 'utf8');
-    const rendererCode = fs.readFileSync(path.join(activeRuntimeRoot, 'meter-renderer.js'), 'utf8');
+    const corePath = path.join(activeRuntimeRoot, 'meter-core.js');
+    const rendererPath = path.join(activeRuntimeRoot, 'meter-renderer.js');
+    const mtimeKey = `${fs.statSync(corePath).mtimeMs}:${fs.statSync(rendererPath).mtimeMs}`;
+    if (cachedMeterSource && !forceReload && mtimeKey === cachedMeterMtimeKey) return cachedMeterSource;
+    const coreCode = fs.readFileSync(corePath, 'utf8');
+    const rendererCode = fs.readFileSync(rendererPath, 'utf8');
     const vm = rendererCode.match(/(?:METER_VERSION\s*=\s*|version:\s*)['"]([^'"]+)['"]/);
     if (vm && vm[1]) cachedMeterVersion = vm[1];
+    cachedMeterMtimeKey = mtimeKey;
     cachedMeterSource = `${coreCode}\n${rendererCode}\ntrue;`;
     return cachedMeterSource;
   } catch {
-    return '';
+    return cachedMeterSource || '';
   }
+}
+
+function getApiKeyLedgersFilePath() {
+  return path.join(getEffectiveStateDir(), 'state', 'apikey-ledgers.json');
+}
+
+function readPersistedApiKeyLedgers() {
+  try {
+    const fp = getApiKeyLedgersFilePath();
+    if (!fs.existsSync(fp)) return { lastActiveMode: '', slots: {} };
+    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return { lastActiveMode: '', slots: {} };
+    const slots = (parsed.slots && typeof parsed.slots === 'object') ? parsed.slots : {};
+    const lastActiveMode = typeof parsed.lastActiveMode === 'string' ? parsed.lastActiveMode : '';
+    return { lastActiveMode, slots };
+  } catch {
+    return { lastActiveMode: '', slots: {} };
+  }
+}
+
+function writePersistedApiKeyLedgers(nextStore) {
+  const safeStore = {
+    lastActiveMode: typeof nextStore?.lastActiveMode === 'string' ? nextStore.lastActiveMode.slice(0, 64) : '',
+    slots: {}
+  };
+  if (nextStore?.slots && typeof nextStore.slots === 'object') {
+    const entries = Object.entries(nextStore.slots).slice(0, 32);
+    for (const [k, v] of entries) {
+      if (!k || typeof v !== 'object' || !v) continue;
+      const safeKey = String(k).slice(0, 48);
+      safeStore.slots[safeKey] = {
+        ...(v.anchorBalanceUSD != null && Number.isFinite(Number(v.anchorBalanceUSD)) ? { anchorBalanceUSD: Number(v.anchorBalanceUSD) } : {}),
+        ...(v.warnThresholdUSD != null && Number.isFinite(Number(v.warnThresholdUSD)) ? { warnThresholdUSD: Math.max(0, Number(v.warnThresholdUSD)) } : {}),
+        ...(typeof v.spentUSD === 'number' && Number.isFinite(v.spentUSD) ? { spentUSD: Math.max(0, v.spentUSD) } : {}),
+        ...(typeof v.cursorDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.cursorDate) ? { cursorDate: v.cursorDate } : {}),
+        ...(typeof v.cursorCostUSD === 'number' && Number.isFinite(v.cursorCostUSD) ? { cursorCostUSD: Math.max(0, v.cursorCostUSD) } : {}),
+        ...(v.pendingBaseline === true ? { pendingBaseline: true } : {}),
+        ...(typeof v.anchorDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.anchorDate) ? { anchorDate: v.anchorDate } : {}),
+        ...(typeof v.anchorAt === 'number' && Number.isFinite(v.anchorAt) ? { anchorAt: v.anchorAt } : {}),
+        hidden: Boolean(v.hidden)
+      };
+    }
+  }
+  try {
+    const fp = getApiKeyLedgersFilePath();
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    const tmp = `${fp}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(safeStore, null, 2), 'utf8');
+    fs.renameSync(tmp, fp);
+  } catch {}
+  return safeStore;
 }
 
 let lastRuntimeStampKey = '';
@@ -313,6 +370,29 @@ function registerIpcOnce() {
     } catch (e) {
       return { ok: false, error: e.message };
     }
+  });
+
+  ipcMain.handle('context-meter:quota-status', async (event, force) => {
+    const url = isLocalMainFrameSender(event);
+    if (!url) throw new Error('仅允许本机主聊天窗口');
+    recordRuntimeHeartbeat(url.origin);
+    try {
+      const out = await callWithAuthRetry(url.origin, event.sender, csrfToken =>
+        collectQuotaStatusJsonAsync(url.origin, { force: force === true, csrfToken })
+      );
+      return { ok: true, json: out.json, ledgerStore: readPersistedApiKeyLedgers() };
+    } catch (e) {
+      return { ok: false, error: e.message, ledgerStore: readPersistedApiKeyLedgers() };
+    }
+  });
+
+  ipcMain.handle('context-meter:apikey-ledger', async (event, action, nextStore) => {
+    const url = isLocalMainFrameSender(event);
+    if (!url) throw new Error('仅允许本机主聊天窗口');
+    if (action === 'set' && nextStore && typeof nextStore === 'object') {
+      return { ok: true, store: writePersistedApiKeyLedgers(nextStore) };
+    }
+    return { ok: true, store: readPersistedApiKeyLedgers() };
   });
 
   ipcMain.handle('context-meter:sync-overlay', async (event, options) => {

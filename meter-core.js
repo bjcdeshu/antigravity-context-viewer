@@ -298,6 +298,333 @@
     };
   }
 
+  function parseProtoTimestampIso(ts) {
+    if (!ts) return '';
+    if (typeof ts === 'string') {
+      const d = new Date(ts);
+      return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+    }
+    if (typeof ts === 'object') {
+      const sec = Number(ts.seconds ?? ts.secs);
+      const nanos = Number(ts.nanos ?? 0) || 0;
+      if (Number.isFinite(sec) && sec > 0) {
+        return new Date(sec * 1000 + Math.floor(nanos / 1e6)).toISOString();
+      }
+    }
+    return '';
+  }
+
+  function formatCountdownCompact(resetTimeInput, nowMs = Date.now()) {
+    const iso = parseProtoTimestampIso(resetTimeInput);
+    if (!iso) return { compact: '', spaced: '', resetAtIso: '', expired: false, diffMs: null };
+    const targetMs = new Date(iso).getTime();
+    if (!Number.isFinite(targetMs)) return { compact: '', spaced: '', resetAtIso: '', expired: false, diffMs: null };
+    const diffMs = targetMs - nowMs;
+    if (diffMs <= 0) {
+      return { compact: '<1m', spaced: '<1m', resetAtIso: iso, expired: true, diffMs };
+    }
+    const totalMins = Math.floor(diffMs / 60000);
+    const days = Math.floor(totalMins / 1440);
+    const hours = Math.floor((totalMins % 1440) / 60);
+    const mins = totalMins % 60;
+    let compact = '<1m';
+    let spaced = '<1m';
+    if (days > 0) {
+      compact = hours > 0 ? `${days}d${hours}h` : `${days}d`;
+      spaced = hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+    } else if (hours > 0) {
+      compact = mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
+      spaced = mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+    } else if (mins > 0) {
+      compact = `${mins}m`;
+      spaced = `${mins}m`;
+    }
+    return { compact, spaced, resetAtIso: iso, expired: false, diffMs };
+  }
+
+  function normalizeQuotaWindowKind(rawWindow, fallbackLabel = '') {
+    const s = String(rawWindow || '').trim().toLowerCase();
+    const fb = String(fallbackLabel || '').trim().toLowerCase();
+    const probe = s || fb;
+    if (s === '5h' || /\b5\s*h(?:ours?|rs?)?\b/.test(probe)) {
+      return { code: '5h', shortLabel: '5h', fullLabel: '5 小时窗口', sortOrder: 1 };
+    }
+    if (s === 'weekly' || s === '7d' || s === '1w' || s === '168h' || /\b(?:weekly|7\s*d(?:ays?)?)\b/.test(probe)) {
+      return { code: '7d', shortLabel: '7d', fullLabel: '7 天周配额', sortOrder: 2 };
+    }
+    if (s === 'daily' || s === '1d' || s === '24h' || /\b(?:daily|24\s*h)\b/.test(probe)) {
+      return { code: '1d', shortLabel: '1d', fullLabel: '每日配额', sortOrder: 1.5 };
+    }
+    const m = s.match(/^(\d+)\s*([smhdw])$/);
+    if (m) {
+      const code = `${m[1]}${m[2]}`;
+      const unitMap = { s: '秒', m: '分钟', h: '小时', d: '天', w: '周' };
+      return { code, shortLabel: code, fullLabel: `${m[1]} ${unitMap[m[2]] || m[2]}窗口`, sortOrder: m[2] === 'h' ? 1.2 : 2.5 };
+    }
+    return { code: '', shortLabel: '', fullLabel: fallbackLabel || '配额窗口', sortOrder: 3 };
+  }
+
+  function extractBucketRemainingFraction(bucket) {
+    if (!bucket || typeof bucket !== 'object') return null;
+    let frac = null;
+    if (typeof bucket.remainingFraction === 'number' && Number.isFinite(bucket.remainingFraction)) {
+      frac = bucket.remainingFraction;
+    } else if (typeof bucket.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)) {
+      frac = bucket.remaining_fraction;
+    } else if (bucket.remaining && typeof bucket.remaining === 'object') {
+      if (bucket.remaining.case === 'remainingFraction' && typeof bucket.remaining.value === 'number') {
+        frac = bucket.remaining.value;
+      } else if (typeof bucket.remaining.remainingFraction === 'number') {
+        frac = bucket.remaining.remainingFraction;
+      }
+    }
+    if (frac === null || !Number.isFinite(frac)) return null;
+    return Math.max(0, Math.min(1, frac));
+  }
+
+  function normalizeQuotaSummary(rawQuotaSummary, options = {}) {
+    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+    const currentModel = String(options.currentModel || '').trim();
+    const cascadeConfigs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
+    const unwrapped = (rawQuotaSummary && typeof rawQuotaSummary === 'object' && rawQuotaSummary.response && typeof rawQuotaSummary.response === 'object')
+      ? rawQuotaSummary.response
+      : rawQuotaSummary;
+
+    const rawGroups = [];
+    if (unwrapped && typeof unwrapped === 'object') {
+      if (Array.isArray(unwrapped.groups) && unwrapped.groups.length > 0) {
+        for (const g of unwrapped.groups) {
+          if (g && Array.isArray(g.buckets) && g.buckets.length > 0) rawGroups.push(g);
+        }
+      }
+      if (rawGroups.length === 0 && Array.isArray(unwrapped.buckets) && unwrapped.buckets.length > 0) {
+        rawGroups.push({ displayName: unwrapped.description || '订阅模型配额', buckets: unwrapped.buckets });
+      }
+    }
+
+    // 兼容旧版宿主：若 RetrieveUserQuotaSummary 未返回分组，但 GetUserStatus 的 cascadeModelConfigs 带有 quotaInfo，则自动聚合降级展示
+    if (rawGroups.length === 0 && cascadeConfigs.length > 0) {
+      const seenPools = new Map();
+      for (const cfg of cascadeConfigs) {
+        const qi = cfg?.quotaInfo;
+        if (!qi || typeof qi.remainingFraction !== 'number') continue;
+        const pKey = getModelPoolKey(cfg.modelId || cfg.placeholder || cfg.label || '');
+        const groupKey = pKey !== 'unknown' ? pKey : (cfg.label || cfg.modelId || 'default');
+        if (!seenPools.has(groupKey)) {
+          seenPools.set(groupKey, {
+            displayName: cfg.label || groupKey,
+            buckets: [{
+              bucketId: groupKey,
+              displayName: cfg.label || groupKey,
+              window: qi.window || qi.refreshWindowLabel || '',
+              remainingFraction: qi.remainingFraction,
+              resetTime: qi.resetTime || ''
+            }]
+          });
+        }
+      }
+      for (const g of seenPools.values()) rawGroups.push(g);
+    }
+
+    const groups = [];
+    for (let gi = 0; gi < rawGroups.length; gi++) {
+      const rg = rawGroups[gi];
+      const buckets = [];
+      for (let bi = 0; bi < (rg.buckets || []).length; bi++) {
+        const rb = rg.buckets[bi];
+        if (!rb || rb.disabled === true) continue;
+        const frac = extractBucketRemainingFraction(rb);
+        if (frac === null) continue;
+        const win = normalizeQuotaWindowKind(
+          rb.window || rb.refreshWindowLabel || rb.refresh_window_label || '',
+          rb.displayName || rb.description || ''
+        );
+        const pct = Math.round(frac * 100);
+        const cd = formatCountdownCompact(rb.resetTime || rb.reset_time, nowMs);
+        const tone = (pct <= 5 || frac === 0) ? 'danger' : (pct <= 20 ? 'warn' : 'normal');
+        buckets.push({
+          bucketId: String(rb.bucketId || rb.bucket_id || `${gi}-${bi}`),
+          displayName: String(rb.displayName || rb.display_name || win.fullLabel || ''),
+          description: String(rb.description || ''),
+          windowCode: win.code,
+          shortLabel: win.shortLabel,
+          fullLabel: win.fullLabel,
+          sortOrder: win.sortOrder,
+          remainingFraction: frac,
+          remainingPct: pct,
+          tone,
+          resetTimeIso: cd.resetAtIso,
+          resetTimeZh: cd.resetAtIso ? formatResetTimeZh(cd.resetAtIso) : '',
+          countdownCompact: cd.compact,
+          countdownSpaced: cd.spaced
+        });
+      }
+      if (buckets.length === 0) continue;
+      buckets.sort((a, b) => a.sortOrder - b.sortOrder || a.remainingFraction - b.remainingFraction);
+      let bottleneck = buckets[0];
+      for (const b of buckets) {
+        if (
+          b.remainingFraction < bottleneck.remainingFraction - 1e-6 ||
+          (Math.abs(b.remainingFraction - bottleneck.remainingFraction) <= 1e-6 && b.sortOrder < bottleneck.sortOrder)
+        ) {
+          bottleneck = b;
+        }
+      }
+      const groupTitle = String(rg.displayName || rg.display_name || buckets[0]?.displayName || `模型池 ${gi + 1}`).trim();
+      groups.push({
+        groupId: `group-${gi}`,
+        displayName: groupTitle,
+        description: String(rg.description || ''),
+        poolKey: getModelPoolKey(groupTitle),
+        buckets,
+        bottleneck
+      });
+    }
+
+    if (groups.length === 0) {
+      return {
+        hasQuota: false,
+        groups: [],
+        activeGroup: null,
+        bottleneck: null,
+        pillText: '',
+        compactPillText: '',
+        tone: 'normal'
+      };
+    }
+
+    const ORCHESTRATOR_BASE_POOL = {
+      'gemini-pro-orchestrator': 'gemini-4-carbon',
+      'gemini-pro-orchestrator-argon': 'gemini-4-argon',
+      'gemini-pro-orchestrator-neon': 'gemini-4-neon'
+    };
+    const rawTargetPool = currentModel ? getModelPoolKey(currentModel) : 'unknown';
+    const targetPool = ORCHESTRATOR_BASE_POOL[rawTargetPool] || rawTargetPool;
+    const targetLower = currentModel.toLowerCase();
+    let activeGroup = null;
+    if (currentModel) {
+      activeGroup = groups.find(g => {
+        const gBasePool = ORCHESTRATOR_BASE_POOL[g.poolKey] || g.poolKey;
+        if (targetPool !== 'unknown' && (g.poolKey === rawTargetPool || gBasePool === targetPool)) return true;
+        if (g.displayName.toLowerCase().includes(targetLower) || targetLower.includes(g.displayName.toLowerCase())) return true;
+        return g.buckets.some(b => {
+          const bpRaw = getModelPoolKey(`${b.displayName} ${b.bucketId}`);
+          const bp = ORCHESTRATOR_BASE_POOL[bpRaw] || bpRaw;
+          return (targetPool !== 'unknown' && (bpRaw === rawTargetPool || bp === targetPool)) || (b.displayName && targetLower.includes(b.displayName.toLowerCase()));
+        });
+      }) || null;
+    }
+    if (!activeGroup) {
+      // 未进入具体会话或未命中专属分组时，优先展示当前余量最紧的分组
+      activeGroup = groups.slice().sort((a, b) => a.bottleneck.remainingFraction - b.bottleneck.remainingFraction)[0] || groups[0];
+    }
+
+    const bn = activeGroup.bottleneck;
+    const prefix = bn.shortLabel ? `${bn.shortLabel} ` : '';
+    const baseText = `${prefix}${bn.remainingPct}%`;
+    const showCountdownOnPill = bn.remainingPct <= 20 && Boolean(bn.countdownCompact);
+    const pillText = showCountdownOnPill ? `${baseText} · ${bn.countdownCompact}` : baseText;
+
+    return {
+      hasQuota: true,
+      groups,
+      activeGroup,
+      bottleneck: bn,
+      remainingFraction: bn.remainingFraction,
+      remainingPct: bn.remainingPct,
+      tone: bn.tone,
+      pillText,
+      compactPillText: baseText
+    };
+  }
+
+  function resolveApiKeySlotId(apiKeyStatus) {
+    const rawSuffix = typeof apiKeyStatus?.savedKeySuffix === 'string' ? apiKeyStatus.savedKeySuffix.trim() : '';
+    const safeSuffix = rawSuffix.replace(/[^a-zA-Z0-9_-]/g, '').slice(-8);
+    const len = Math.max(0, Number(apiKeyStatus?.savedKeyLength) || 0);
+    if (safeSuffix) {
+      return {
+        slotId: len > 0 ? `${len}:${safeSuffix}` : `suffix:${safeSuffix}`,
+        suffix: safeSuffix,
+        displayMask: `•••${safeSuffix}`
+      };
+    }
+    return {
+      slotId: 'default',
+      suffix: '',
+      displayMask: '当前 Key'
+    };
+  }
+
+  function computeStandardCostSinceDate(dailyMap, sinceDate = '', options = {}) {
+    if (!dailyMap || typeof dailyMap !== 'object') return 0;
+    const cleanSince = /^\d{4}-\d{2}-\d{2}$/.test(String(sinceDate || '')) ? String(sinceDate) : '';
+    let sumUSD = 0;
+    for (const [dKey, rec] of Object.entries(dailyMap)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dKey) || !rec) continue;
+      if (cleanSince && dKey < cleanSince) continue;
+      const dayCost = getDailyReferenceCost(rec, {
+        pricingMode: 'standard',
+        dateKey: dKey,
+        cascadeModelConfigs: options.cascadeModelConfigs
+      });
+      sumUSD += Number(dayCost.rawCostUSD ?? dayCost.costUSD) || 0;
+    }
+    return sumUSD;
+  }
+
+  function evaluateApiKeyBalance(slotEntry, currentCostSinceAnchorUSD = 0) {
+    const hidden = Boolean(slotEntry?.hidden);
+    const rawAnchor = slotEntry?.anchorBalanceUSD;
+    const hasAnchor = rawAnchor !== null && rawAnchor !== undefined && rawAnchor !== '' && Number.isFinite(Number(rawAnchor));
+    const rawWarn = slotEntry?.warnThresholdUSD;
+    const warnUSD = (rawWarn !== null && rawWarn !== undefined && rawWarn !== '' && Number.isFinite(Number(rawWarn)))
+      ? Math.max(0, Number(rawWarn))
+      : 15;
+    if (!hasAnchor) {
+      return {
+        configured: false,
+        hidden,
+        anchorUSD: null,
+        warnUSD,
+        spentUSD: 0,
+        remainingUSD: null,
+        tone: 'muted',
+        pillText: 'KEY',
+        compactPillText: 'KEY',
+        anchorDate: '',
+        anchorAt: 0
+      };
+    }
+    const anchorUSD = Number(rawAnchor);
+    let spentUSD = 0;
+    if (typeof slotEntry?.spentUSD === 'number' && Number.isFinite(slotEntry.spentUSD)) {
+      spentUSD = Math.max(0, slotEntry.spentUSD);
+    } else {
+      const baselineUSD = Math.max(0, Number(slotEntry?.baselineCostUSD) || 0);
+      const curCost = Math.max(0, Number(currentCostSinceAnchorUSD) || 0);
+      spentUSD = Math.max(0, curCost - baselineUSD);
+    }
+    const remainingUSD = anchorUSD - spentUSD;
+    const tone = remainingUSD <= 0 ? 'danger' : (remainingUSD <= warnUSD ? 'warn' : 'normal');
+    const absVal = Math.abs(remainingUSD);
+    const formatted = absVal >= 1000 ? `$${absVal.toFixed(0)}` : `$${absVal.toFixed(2)}`;
+    const signedText = remainingUSD < 0 ? `-${formatted}` : formatted;
+    return {
+      configured: true,
+      hidden,
+      anchorUSD,
+      warnUSD,
+      spentUSD: Number(spentUSD.toFixed(4)),
+      remainingUSD: Number(remainingUSD.toFixed(4)),
+      tone,
+      pillText: signedText,
+      compactPillText: signedText,
+      anchorDate: String(slotEntry?.anchorDate || ''),
+      anchorAt: Number(slotEntry?.anchorAt) || 0
+    };
+  }
+
   function classifyRequestError(input, options = {}) {
     const error = typeof input === 'string' ? input : String(input?.error || input?.message || '');
     const currentModel = options.currentModel || '';
@@ -1322,6 +1649,12 @@
     classifyRequestError,
     resolveModelQuota,
     formatResetTimeZh,
+    formatCountdownCompact,
+    normalizeQuotaWindowKind,
+    normalizeQuotaSummary,
+    resolveApiKeySlotId,
+    computeStandardCostSinceDate,
+    evaluateApiKeyBalance,
     getLvlForRange,
     getDailyReferenceCost,
     calculateIntervalCost,

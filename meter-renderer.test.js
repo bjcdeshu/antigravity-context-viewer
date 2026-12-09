@@ -1719,6 +1719,279 @@ test('v3.2.0: Antigravity v2.34.0 authBootstrap pollMetadata IPC fallback and qu
   api.dispose();
 });
 
+test('v3.2.3 Antigravity v2.39.0 native window-controls-reserve: no duplicate #ag-wco-spacer and no --right-cluster-width clobber', () => {
+  const h = harness();
+  const api = h.sandbox.__AGContextMeter;
+  h.sandbox.window.innerWidth = 1400;
+  h.sandbox.window.innerHeight = 900;
+
+  let activeSpacer = {
+    id: 'ag-wco-spacer',
+    removed: false,
+    remove() {
+      this.removed = true;
+      activeSpacer = null;
+    }
+  };
+  let hostFixStyleEl = null;
+  const nativeReserveEl = {
+    getAttribute: k => (k === 'data-testid' ? 'window-controls-reserve' : 'true'),
+    getBoundingClientRect: () => ({ left: 1296, top: 0, right: 1400, bottom: 40, width: 104, height: 40 }),
+    style: { width: '104px' }
+  };
+  const topRightCluster = {
+    children: [],
+    style: {},
+    appendChild(node) {
+      this.children.push(node);
+      activeSpacer = node;
+    },
+    querySelector(sel) {
+      return sel.includes('window-controls-reserve') ? nativeReserveEl : null;
+    },
+    querySelectorAll() {
+      return [nativeReserveEl];
+    },
+    getBoundingClientRect: () => ({ left: 1268, top: 0, right: 1400, bottom: 40, width: 132, height: 40 })
+  };
+
+  h.sandbox.document.head = {
+    appendChild(node) {
+      if (node.id === 'ag-topbar-host-fix') hostFixStyleEl = node;
+    }
+  };
+  h.sandbox.document.getElementById = id => {
+    if (id === 'ag-wco-spacer') return activeSpacer;
+    if (id === 'ag-topbar-host-fix') return hostFixStyleEl;
+    return null;
+  };
+  h.sandbox.document.querySelector = sel => {
+    if (sel === '[data-testid="toggle-aux-sidebar"]') {
+      return {
+        closest: () => topRightCluster,
+        getBoundingClientRect: () => ({ left: 1268, top: 6, right: 1296, bottom: 34, width: 28, height: 28 })
+      };
+    }
+    if (sel.includes('window-controls-reserve')) return nativeReserveEl;
+    return null;
+  };
+
+  api.syncWcoForTest();
+  assert.equal(activeSpacer, null, 'stale #ag-wco-spacer must be removed when host renders native window-controls-reserve');
+  assert.equal(topRightCluster.children.length, 0, 'must not append duplicate #ag-wco-spacer in v2.39.0');
+  assert.ok(hostFixStyleEl, '#ag-topbar-host-fix style tag must still exist for no-drag & hover reveal');
+  assert.doesNotMatch(
+    hostFixStyleEl.textContent,
+    /--right-cluster-width/,
+    'must not clobber host ResizeObserver --right-cluster-width when native window-controls-reserve exists'
+  );
+  assert.match(hostFixStyleEl.textContent, /#ag-context-meter\s*\{\s*-webkit-app-region:\s*no-drag;/);
+
+  api.dispose();
+});
+
+test('v3.3.0 dual-mode 3rd capsule (#badge-quota): subscription 5h/7d bottleneck + API Key per-suffix anchor, live zero-double-count deduction, and hide/reopen', async () => {
+  const FixedNow = class extends Date {
+    constructor(...args) {
+      if (args.length === 0) super('2026-12-09T04:00:00Z');
+      else super(...args);
+    }
+    static now() { return Date.parse('2026-12-09T04:00:00Z'); }
+  };
+  const h = harness(session(), FixedNow);
+  const api = h.sandbox.__AGContextMeter;
+  h.finishScan();
+  h.pending[0].resolve(response({
+    responseModel: 'MODEL_PLACEHOLDER_M427',
+    usage: { responseId: 'r1', inputTokens: 100000, outputTokens: 10000 },
+    chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 1000000 } }
+  }));
+  await h.flush();
+
+  // Boot state: hidden before quota status arrives
+  assert.equal(h.elements.get('badge-quota').hidden, true);
+
+  // 1) Subscription mode: 5h 78% vs 7d 64% -> shows bottleneck '7d 64%' without countdown (>20%)
+  const in1h42m = new Date(FixedNow.now() + 102 * 60000 + 20000).toISOString();
+  const in4d6h = new Date(FixedNow.now() + (4 * 1440 + 360) * 60000).toISOString();
+  api.setQuotaStatusForTest({
+    apiKeyStatus: { active: false, hasSavedKey: false },
+    userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    quotaSummary: {
+      groups: [
+        {
+          displayName: 'Gemini 4 Carbon',
+          buckets: [
+            { bucketId: 'c-5h', window: '5h', remainingFraction: 0.78, resetTime: in1h42m },
+            { bucketId: 'c-7d', window: '7d', remainingFraction: 0.64, resetTime: in4d6h }
+          ]
+        }
+      ]
+    }
+  });
+
+  assert.equal(h.elements.get('badge-quota').hidden, false);
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-mode'), 'subscription');
+  assert.equal(h.elements.get('quota-ring-wrap').hidden, false);
+  assert.equal(h.elements.get('quota-key-icon').hidden, true);
+  assert.match(source, /#badge-quota\[data-mode="apikey"\]\s*\.quota-ring-wrap\{display:none!important\}/);
+  assert.match(source, /id="quota-ring-svg"[^>]*width="18"[^>]*height="18"/);
+  assert.match(source, /id="quota-ring-fill"[^>]*r="6\.5"[^>]*stroke-width="2"[^>]*stroke-linecap="butt"/);
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-tone'), 'normal');
+  assert.equal(h.elements.get('quota-amount').textContent, '7d 64%');
+
+  // Hover tooltip shows both 5h and 7d side-by-side
+  h.elements.get('badge-quota').trigger('mouseenter');
+  assert.equal(h.elements.get('context-tooltip').getAttribute('data-anchor'), 'quota');
+  assert.match(h.elements.get('ctx-tip-pct').textContent, /5h 78% · 7d 64% 剩余/);
+  h.elements.get('badge-quota').trigger('mouseleave');
+
+  // Low quota (<=20%) reveals compact countdown on topbar pill
+  api.setQuotaStatusForTest({
+    apiKeyStatus: { active: false },
+    quotaSummary: {
+      groups: [
+        {
+          displayName: 'Gemini 4 Carbon',
+          buckets: [
+            { bucketId: 'c-5h', window: '5h', remainingFraction: 0.14, resetTime: in1h42m },
+            { bucketId: 'c-7d', window: '7d', remainingFraction: 0.64, resetTime: in4d6h }
+          ]
+        }
+      ]
+    }
+  });
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-tone'), 'warn');
+  assert.equal(h.elements.get('quota-amount').textContent, '5h 14% · 1h42m');
+
+  // Clicking opens #panel-quota with group bars
+  h.elements.get('badge-quota').click();
+  assert.equal(h.elements.get('panel-quota').hidden, false);
+  assert.equal(h.elements.get('quota-groups-list').children.length, 1);
+
+  // 2) Switch to API Key A (•••x9Qa): unconfigured shows 'KEY'
+  const todayKey = '2026-12-09';
+  api.setTokenHistoryForTest({
+    dailyMap: {
+      [todayKey]: {
+        total: 110000,
+        input: 100000,
+        output: 10000,
+        cache: 0,
+        steps: 1,
+        models: { 'gemini-4-carbon': { input: 100000, output: 10000, cache: 0, total: 110000 } }
+      }
+    }
+  });
+  api.setQuotaStatusForTest({
+    apiKeyStatus: { active: true, hasSavedKey: true, savedKeyLength: 39, savedKeySuffix: 'x9Qa' }
+  });
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-mode'), 'apikey');
+  assert.equal(h.elements.get('quota-ring-wrap').hidden, true, 'HTMLElement wrapper must hide quota ring in API Key mode (no SVG .hidden leak)');
+  assert.equal(h.elements.get('quota-key-icon').hidden, false);
+  assert.equal(h.elements.get('quota-amount').textContent, 'KEY');
+
+  // Calibrate $97.08 with custom warning line $96.90 at T0 -> starts at exact $97.08
+  api.saveApiKeyAnchorForTest('97.08', '96.90');
+  assert.equal(h.elements.get('quota-amount').textContent, '$97.08');
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-tone'), 'normal');
+
+  // Simulate a new live turn via requestPoll (+100K input, +10K output on Carbon standard: $4/1M in + $20/1M out = $0.40 + $0.20 = $0.60 -> $97.08 - $0.60 = $96.48)
+  h.sandbox.Date.now = () => Date.parse('2026-12-09T04:01:00Z');
+  h.tick();
+  const nextPoll = h.pending[h.pending.length - 1];
+  nextPoll.resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [
+        { chatModel: { responseModel: 'MODEL_PLACEHOLDER_M427', usage: { responseId: 'r1', inputTokens: 100000, outputTokens: 10000 } } },
+        { chatModel: { responseModel: 'MODEL_PLACEHOLDER_M427', usage: { responseId: 'r2', inputTokens: 100000, outputTokens: 10000 } } }
+      ]
+    })
+  });
+  await h.flush();
+  assert.equal(h.elements.get('quota-amount').textContent, '$96.48', 'Live turn must immediately deduct $0.60 standard cost -> $96.48');
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-tone'), 'warn', '$96.48 <= custom $96.90 threshold triggers warn tone');
+
+  // Flush the exact same 2nd turn into disk dailyMap -> must NOT double-count ($96.48 stays $96.48!)
+  api.setTokenHistoryForTest({
+    dailyMap: {
+      [todayKey]: {
+        total: 220000,
+        input: 200000,
+        output: 20000,
+        cache: 0,
+        steps: 2,
+        models: { 'gemini-4-carbon': { input: 200000, output: 20000, cache: 0, total: 220000 } }
+      }
+    }
+  });
+  assert.equal(h.elements.get('quota-amount').textContent, '$96.48', 'Disk history sync must not double-deduct already-counted live turn');
+
+  // 3) Swap to API Key B (•••7Kp2) while #panel-quota is open: form auto-refreshes to Key B, and spending $6.00 on Key B does NOT deduct from Key A!
+  h.elements.get('badge-quota').click();
+  assert.equal(h.elements.get('ak-input-balance').value, '97.08');
+  api.setQuotaStatusForTest({
+    apiKeyStatus: { active: true, hasSavedKey: true, savedKeyLength: 39, savedKeySuffix: '7Kp2' }
+  });
+  assert.equal(h.elements.get('quota-amount').textContent, 'KEY');
+  assert.equal(h.elements.get('ak-input-balance').value, '', 'Form input must auto-refresh when active key slot changes');
+
+  // Spend $6.00 (1M input + 100K output on Carbon standard = $4 + $2 = $6) while on Key B
+  api.setTokenHistoryForTest({
+    dailyMap: {
+      [todayKey]: {
+        total: 1320000,
+        input: 1200000,
+        output: 120000,
+        cache: 0,
+        steps: 3,
+        models: { 'gemini-4-carbon': { input: 1200000, output: 120000, cache: 0, total: 1320000 } }
+      }
+    }
+  });
+
+  // Switch back to Key A (•••x9Qa): Key A must still be $96.48 (zero cross-key leakage!)
+  api.setQuotaStatusForTest({
+    apiKeyStatus: { active: true, hasSavedKey: true, savedKeyLength: 39, savedKeySuffix: 'x9Qa' }
+  });
+  assert.equal(h.elements.get('quota-amount').textContent, '$96.48', 'Spend incurred on Key B must never be deducted from Key A');
+
+  // Invalid / badInput save must NOT delete stored calibration
+  h.elements.get('ak-input-balance').value = '';
+  h.elements.get('ak-input-balance').validity = { badInput: true };
+  h.elements.get('ak-save-btn').click();
+  assert.equal(h.elements.get('quota-amount').textContent, '$96.48', 'Invalid input on Save must not clear saved anchor');
+  h.elements.get('ak-input-balance').validity = { badInput: false };
+
+  // Opening an archived chat with pre-existing turns must NOT double-deduct old turns
+  h.sandbox.location.pathname = '/c/88888888-8888-8888-8888-888888888888';
+  h.tick();
+  h.finishScan(h.scans.length - 1);
+  h.pending[h.pending.length - 1].resolve(response({
+    responseModel: 'MODEL_PLACEHOLDER_M427',
+    usage: { responseId: 'old-archived-1', inputTokens: 500000, outputTokens: 50000 }
+  }));
+  await h.flush();
+  assert.equal(h.elements.get('quota-amount').textContent, '$96.48', 'Initial poll of pre-existing archived conversation turns must not deduct from balance');
+
+  // 4) Hide capsule on topbar -> reveals reopen button in Panel B AND remains reachable via #panel-open-quota-btn in ring-only mode
+  h.elements.get('ak-hide-btn').click();
+  assert.equal(h.elements.get('badge-quota').hidden, true);
+  assert.equal(h.elements.get('apikey-ledger-reopen').hidden, false);
+  api.setAvailableWidthForTest(50);
+  assert.equal(api.getLayoutMode(), 'ring-only');
+  h.elements.get('badge').click();
+  assert.equal(h.elements.get('panel-open-quota-btn').hidden, false);
+  h.elements.get('panel-open-quota-btn').click();
+  assert.equal(h.elements.get('badge-quota').hidden, false);
+  assert.equal(h.elements.get('panel-quota').hidden, false);
+
+  api.dispose();
+});
+
+
+
 
 
 
