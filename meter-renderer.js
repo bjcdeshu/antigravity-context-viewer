@@ -56,7 +56,7 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.3.0';
+  const METER_VERSION = '3.3.1';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const QUOTA_RING_RADIUS = RING_RADIUS;
@@ -274,7 +274,7 @@
     }
     :host([data-occupancy="warn"]) #context-amount{color:var(--ag-ring-warn)}
     :host([data-occupancy="danger"]) #context-amount{color:var(--ag-ring-danger)}
-    .ring-svg{width:18px;height:18px;display:block;flex-shrink:0;overflow:visible}
+    .ring-svg{width:14px;height:14px;display:block;flex-shrink:0;overflow:visible}
     .ring-track{stroke:var(--ag-custom-ring-track,var(--ag-ring-track-default))}
     .ring-fill{
       stroke:var(--ag-custom-ring-used,var(--ag-ring-used-default));
@@ -288,16 +288,16 @@
     .speed-icon{width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;opacity:0.88}
 
     #badge-quota{color:var(--ag-toolbar-fg)}
-    #badge-quota[data-mode="subscription"]{padding:0 8px 0 7px}
+    #badge-quota[data-ring="on"]{padding:0 8px 0 7px}
     #badge-quota:hover,#badge-quota:focus-visible,#badge-quota[aria-expanded="true"]{color:var(--ag-toolbar-fg-hover)}
     #badge-quota[data-tone="warn"]{color:var(--ag-warn)}
     #badge-quota[data-tone="danger"]{color:var(--ag-danger)}
     #badge-quota[data-tone="muted"]{opacity:0.8}
     #badge-quota[data-tone="muted"]:hover,#badge-quota[data-tone="muted"]:focus-visible{opacity:1}
-    .quota-ring-wrap{width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
-    #badge-quota[data-mode="apikey"] .quota-ring-wrap{display:none!important}
-    #badge-quota[data-mode="subscription"] .quota-key-icon{display:none!important}
-    .quota-ring-svg{width:18px;height:18px;display:block;flex-shrink:0;overflow:visible}
+    .quota-ring-wrap{width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+    #badge-quota[data-ring="off"] .quota-ring-wrap{display:none!important}
+    #badge-quota[data-ring="on"] .quota-key-icon{display:none!important}
+    .quota-ring-svg{width:14px;height:14px;display:block;flex-shrink:0;overflow:visible}
     .quota-ring-track{stroke:var(--ag-ring-track-default)}
     .quota-ring-fill{stroke:var(--ag-ring-used-default);transition:stroke-dasharray .22s ease,stroke .15s ease}
     #badge-quota[data-tone="warn"] .quota-ring-fill{stroke:var(--ag-warn)}
@@ -323,6 +323,7 @@
     :host([data-layout="minimal"]) #badge-tokens{display:none!important}
     :host([data-layout="minimal"]) #badge-overflow{display:inline-flex!important}
     :host([data-layout="ring-only"]) #badge.ag-unit-ring{width:28px;padding:0;gap:0}
+    :host([data-layout="ring-only"]) #badge .ring-svg{width:16px;height:16px}
     :host([data-layout="ring-only"]) #context-amount,
     :host([data-layout="ring-only"]) #badge-speed,
     :host([data-layout="ring-only"]) #badge-quota,
@@ -827,9 +828,9 @@
 
   <!-- 顶部基本单元 1: 上下文小圆环与直显用量 -->
   <button id="badge" class="ag-unit ag-unit-ring" type="button" aria-label="会话与上下文统计" aria-describedby="context-tooltip" aria-expanded="false">
-    <svg id="ring-svg" class="ring-svg" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-      <circle id="ring-track" class="ring-track" cx="9" cy="9" r="6.5" fill="none" stroke-width="2"></circle>
-      <circle id="ring-fill" class="ring-fill" cx="9" cy="9" r="6.5" fill="none" stroke-width="2" stroke-linecap="butt" transform="rotate(-90 9 9)" stroke-dasharray="3.2 4.97"></circle>
+    <svg id="ring-svg" class="ring-svg" width="14" height="14" viewBox="0 0 18 18" aria-hidden="true">
+      <circle id="ring-track" class="ring-track" cx="9" cy="9" r="6.5" fill="none" stroke-width="2.3"></circle>
+      <circle id="ring-fill" class="ring-fill" cx="9" cy="9" r="6.5" fill="none" stroke-width="2.3" stroke-linecap="butt" transform="rotate(-90 9 9)" stroke-dasharray="3.2 4.97"></circle>
     </svg>
     <span id="context-amount">--</span>
     <div id="bar-wrap" class="sr-only" aria-hidden="true"><div id="bar-fill" class="meter-bar-fill"></div></div>
@@ -845,11 +846,11 @@
   </button>
 
   <!-- 顶部基本单元 3: 弹药余量槽（账号订阅 5h/7d 短板配额 ⇄ API Key 实时倒扣余额，一槽双态） -->
-  <button id="badge-quota" class="ag-unit" type="button" hidden data-mode="subscription" data-tone="normal" aria-label="订阅配额与 API Key 余额" aria-describedby="context-tooltip" aria-expanded="false">
+  <button id="badge-quota" class="ag-unit" type="button" hidden data-mode="subscription" data-ring="on" data-tone="normal" aria-label="订阅配额与 API Key 余额" aria-describedby="context-tooltip" aria-expanded="false">
     <span id="quota-ring-wrap" class="quota-ring-wrap" aria-hidden="true">
-      <svg id="quota-ring-svg" class="quota-ring-svg" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-        <circle class="quota-ring-track" cx="9" cy="9" r="6.5" fill="none" stroke-width="2"></circle>
-        <circle id="quota-ring-fill" class="quota-ring-fill" cx="9" cy="9" r="6.5" fill="none" stroke-width="2" stroke-linecap="butt" transform="rotate(-90 9 9)" stroke-dasharray="0 40.84"></circle>
+      <svg id="quota-ring-svg" class="quota-ring-svg" width="14" height="14" viewBox="0 0 18 18" aria-hidden="true">
+        <circle class="quota-ring-track" cx="9" cy="9" r="6.5" fill="none" stroke-width="2.3"></circle>
+        <circle id="quota-ring-fill" class="quota-ring-fill" cx="9" cy="9" r="6.5" fill="none" stroke-width="2.3" stroke-linecap="butt" transform="rotate(-90 9 9)" stroke-dasharray="0 40.84"></circle>
       </svg>
     </span>
     <span id="quota-key-icon" class="quota-key-icon" hidden aria-hidden="true">
@@ -4192,10 +4193,17 @@
         panelOpenQuotaBtn.hidden = false;
         panelOpenQuotaBtn.textContent = 'KEY 余额';
       }
-      if (ringWrap) ringWrap.hidden = true;
-      if (keyIcon) keyIcon.hidden = false;
+      const hasApiKeyRing = Boolean(evalRes.configured);
+      if (ringWrap) ringWrap.hidden = !hasApiKeyRing;
+      if (keyIcon) keyIcon.hidden = hasApiKeyRing;
       badgeQuota.setAttribute('data-mode', 'apikey');
+      badgeQuota.setAttribute('data-ring', hasApiKeyRing ? 'on' : 'off');
       badgeQuota.setAttribute('data-tone', evalRes.tone || 'normal');
+      if (hasApiKeyRing && ringFill) {
+        const frac = typeof evalRes.remainingFraction === 'number' ? evalRes.remainingFraction : 0;
+        const usedLen = Math.max(0, Math.min(QUOTA_RING_CIRCUMFERENCE, frac * QUOTA_RING_CIRCUMFERENCE));
+        ringFill.setAttribute('stroke-dasharray', `${usedLen.toFixed(2)} ${QUOTA_RING_CIRCUMFERENCE.toFixed(2)}`);
+      }
       lastQuotaPillWideText = evalRes.pillText;
       lastQuotaPillCompactText = evalRes.compactPillText;
       syncQuotaBadgeText();
@@ -4212,9 +4220,10 @@
         const anchorAtText = evalRes.anchorAt && typeof formatResetTimeZh === 'function'
           ? formatResetTimeZh(new Date(evalRes.anchorAt).toISOString())
           : evalRes.anchorDate;
+        const pctTag = typeof evalRes.remainingPct === 'number' ? `${evalRes.remainingPct}% · ` : '';
         setTooltipContent('quota', {
           title: `API Key 余额锚点（${slot.displayMask}）`,
-          pct: `预估剩余 ${evalRes.pillText}（校准后已扣 $${evalRes.spentUSD.toFixed(2)}）`,
+          pct: `预估剩余 ${evalRes.pillText}（${pctTag}校准后已扣 $${evalRes.spentUSD.toFixed(2)}）`,
           detail: `基准 $${evalRes.anchorUSD.toFixed(2)}${anchorAtText ? `（${anchorAtText}）` : ''} · 预警线 $${evalRes.warnUSD.toFixed(2)}`
         });
       } else {
@@ -4296,6 +4305,7 @@
     if (ringWrap) ringWrap.hidden = false;
     if (keyIcon) keyIcon.hidden = true;
     badgeQuota.setAttribute('data-mode', 'subscription');
+    badgeQuota.setAttribute('data-ring', 'on');
     badgeQuota.setAttribute('data-tone', normQuota.tone || 'normal');
     if (ringFill) {
       const usedLen = Math.max(0, Math.min(QUOTA_RING_CIRCUMFERENCE, normQuota.remainingFraction * QUOTA_RING_CIRCUMFERENCE));

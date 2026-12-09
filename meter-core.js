@@ -513,6 +513,21 @@
           return (targetPool !== 'unknown' && (bpRaw === rawTargetPool || bp === targetPool)) || (b.displayName && targetLower.includes(b.displayName.toLowerCase()));
         });
       }) || null;
+
+      // 适配 v2.39.0 线上粗粒度大类分组（如 "Gemini Models" 与 "Claude and GPT models"）
+      if (!activeGroup) {
+        const isTargetGemini = targetPool.startsWith('gemini-') || /\b(?:gemini|orchestrator)\b/i.test(targetLower);
+        const isTargetClaudeOrGpt = targetPool.startsWith('claude-') || targetPool.startsWith('gpt-') || /\b(?:claude|opus|sonnet|fable|haiku|gpt)\b/i.test(targetLower);
+        if (isTargetGemini) {
+          activeGroup = groups.find(g => /\bgemini\b/i.test(g.displayName) && !/\b(?:claude|gpt)\b/i.test(g.displayName))
+            || groups.find(g => g.buckets.some(b => /\bgemini\b/i.test(`${b.displayName} ${b.bucketId}`)))
+            || null;
+        } else if (isTargetClaudeOrGpt) {
+          activeGroup = groups.find(g => /\b(?:claude|gpt|anthropic|openai)\b/i.test(g.displayName))
+            || groups.find(g => g.buckets.some(b => /\b(?:claude|gpt|anthropic|openai)\b/i.test(`${b.displayName} ${b.bucketId}`)))
+            || null;
+        }
+      }
     }
     if (!activeGroup) {
       // 未进入具体会话或未命中专属分组时，优先展示当前余量最紧的分组
@@ -589,6 +604,8 @@
         warnUSD,
         spentUSD: 0,
         remainingUSD: null,
+        remainingFraction: null,
+        remainingPct: null,
         tone: 'muted',
         pillText: 'KEY',
         compactPillText: 'KEY',
@@ -606,6 +623,8 @@
       spentUSD = Math.max(0, curCost - baselineUSD);
     }
     const remainingUSD = anchorUSD - spentUSD;
+    const remainingFraction = anchorUSD > 0 ? Math.max(0, Math.min(1, remainingUSD / anchorUSD)) : 0;
+    const remainingPct = Math.round(remainingFraction * 100);
     const tone = remainingUSD <= 0 ? 'danger' : (remainingUSD <= warnUSD ? 'warn' : 'normal');
     const absVal = Math.abs(remainingUSD);
     const formatted = absVal >= 1000 ? `$${absVal.toFixed(0)}` : `$${absVal.toFixed(2)}`;
@@ -617,6 +636,8 @@
       warnUSD,
       spentUSD: Number(spentUSD.toFixed(4)),
       remainingUSD: Number(remainingUSD.toFixed(4)),
+      remainingFraction: Number(remainingFraction.toFixed(4)),
+      remainingPct,
       tone,
       pillText: signedText,
       compactPillText: signedText,

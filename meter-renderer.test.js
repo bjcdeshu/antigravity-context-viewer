@@ -1832,11 +1832,14 @@ test('v3.3.0 dual-mode 3rd capsule (#badge-quota): subscription 5h/7d bottleneck
 
   assert.equal(h.elements.get('badge-quota').hidden, false);
   assert.equal(h.elements.get('badge-quota').getAttribute('data-mode'), 'subscription');
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-ring'), 'on');
   assert.equal(h.elements.get('quota-ring-wrap').hidden, false);
   assert.equal(h.elements.get('quota-key-icon').hidden, true);
-  assert.match(source, /#badge-quota\[data-mode="apikey"\]\s*\.quota-ring-wrap\{display:none!important\}/);
-  assert.match(source, /id="quota-ring-svg"[^>]*width="18"[^>]*height="18"/);
-  assert.match(source, /id="quota-ring-fill"[^>]*r="6\.5"[^>]*stroke-width="2"[^>]*stroke-linecap="butt"/);
+  assert.match(source, /#badge-quota\[data-ring="off"\]\s*\.quota-ring-wrap\{display:none!important\}/);
+  assert.match(source, /#badge-quota\[data-ring="on"\]\s*\.quota-key-icon\{display:none!important\}/);
+  assert.match(source, /id="ring-svg"[^>]*width="14"[^>]*height="14"/);
+  assert.match(source, /id="quota-ring-svg"[^>]*width="14"[^>]*height="14"/);
+  assert.match(source, /id="quota-ring-fill"[^>]*r="6\.5"[^>]*stroke-width="2\.3"[^>]*stroke-linecap="butt"/);
   assert.equal(h.elements.get('badge-quota').getAttribute('data-tone'), 'normal');
   assert.equal(h.elements.get('quota-amount').textContent, '7d 64%');
 
@@ -1887,13 +1890,18 @@ test('v3.3.0 dual-mode 3rd capsule (#badge-quota): subscription 5h/7d bottleneck
     apiKeyStatus: { active: true, hasSavedKey: true, savedKeyLength: 39, savedKeySuffix: 'x9Qa' }
   });
   assert.equal(h.elements.get('badge-quota').getAttribute('data-mode'), 'apikey');
-  assert.equal(h.elements.get('quota-ring-wrap').hidden, true, 'HTMLElement wrapper must hide quota ring in API Key mode (no SVG .hidden leak)');
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-ring'), 'off');
+  assert.equal(h.elements.get('quota-ring-wrap').hidden, true, 'Unconfigured API Key shows key icon without empty ring');
   assert.equal(h.elements.get('quota-key-icon').hidden, false);
   assert.equal(h.elements.get('quota-amount').textContent, 'KEY');
 
-  // Calibrate $97.08 with custom warning line $96.90 at T0 -> starts at exact $97.08
+  // Calibrate $97.08 with custom warning line $96.90 at T0 -> starts at exact $97.08 with full 14x14 progress ring (key icon hidden!)
   api.saveApiKeyAnchorForTest('97.08', '96.90');
   assert.equal(h.elements.get('quota-amount').textContent, '$97.08');
+  assert.equal(h.elements.get('badge-quota').getAttribute('data-ring'), 'on');
+  assert.equal(h.elements.get('quota-ring-wrap').hidden, false, 'Calibrated API Key must display live 14x14 progress ring');
+  assert.equal(h.elements.get('quota-key-icon').hidden, true, 'Calibrated API Key hides key icon to avoid crammed dual icons');
+  assert.equal(h.elements.get('quota-ring-fill').getAttribute('stroke-dasharray'), '40.84 40.84');
   assert.equal(h.elements.get('badge-quota').getAttribute('data-tone'), 'normal');
 
   // Simulate a new live turn via requestPoll (+100K input, +10K output on Carbon standard: $4/1M in + $20/1M out = $0.40 + $0.20 = $0.60 -> $97.08 - $0.60 = $96.48)

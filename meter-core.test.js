@@ -1914,6 +1914,48 @@ test('v3.3.0: normalizeQuotaSummary (5h/7d bottleneck, <=20% countdown, proto3 &
   assert.equal(lowOpus.pillText, '5h 14% · 1h42m');
   assert.equal(lowOpus.compactPillText, '5h 14%');
 
+  // 2b) v2.39.0 real umbrella groups ("Gemini Models" vs "Claude and GPT models"): matches active model family rather than unrelated lower group
+  const umbrellaClaude = core.normalizeQuotaSummary({
+    groups: [
+      {
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'gem-7d', window: 'weekly', remainingFraction: 0.02, resetTime: { seconds: reset7dSec } },
+          { bucketId: 'gem-5h', window: '5h', remainingFraction: 1.0, resetTime: reset5hIso }
+        ]
+      },
+      {
+        displayName: 'Claude and GPT models',
+        buckets: [
+          { bucketId: 'cg-7d', window: 'weekly', remainingFraction: 1.0, resetTime: { seconds: reset7dSec } },
+          { bucketId: 'cg-5h', window: '5h', remainingFraction: 1.0, resetTime: reset5hIso }
+        ]
+      }
+    ]
+  }, { currentModel: 'Claude Opus 5.5', nowMs });
+  assert.equal(umbrellaClaude.activeGroup.displayName, 'Claude and GPT models');
+  assert.equal(umbrellaClaude.remainingPct, 100);
+
+  const umbrellaGemini = core.normalizeQuotaSummary({
+    groups: [
+      {
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'gem-7d', window: 'weekly', remainingFraction: 0.75, resetTime: { seconds: reset7dSec } },
+          { bucketId: 'gem-5h', window: '5h', remainingFraction: 1.0, resetTime: reset5hIso }
+        ]
+      },
+      {
+        displayName: 'Claude and GPT models',
+        buckets: [
+          { bucketId: 'cg-7d', window: 'weekly', remainingFraction: 0.05, resetTime: { seconds: reset7dSec } }
+        ]
+      }
+    ]
+  }, { currentModel: 'MODEL_PLACEHOLDER_M427', nowMs });
+  assert.equal(umbrellaGemini.activeGroup.displayName, 'Gemini Models');
+  assert.equal(umbrellaGemini.remainingPct, 75);
+
   // 3) Per-key suffix slot isolation & standard USD deduction
   const slotA = core.resolveApiKeySlotId({ active: true, savedKeyLength: 39, savedKeySuffix: 'x9Qa' });
   const slotB = core.resolveApiKeySlotId({ active: true, savedKeyLength: 39, savedKeySuffix: '7Kp2' });
@@ -1932,16 +1974,22 @@ test('v3.3.0: normalizeQuotaSummary (5h/7d bottleneck, <=20% countdown, proto3 &
   assert.ok(costSinceToday > 10, 'Standard cost on 2026-12-09 must exclude 2026-12-08 and apply standard retail rates');
 
   const entry = { anchorBalanceUSD: 50, warnThresholdUSD: 20, baselineCostUSD: 10, anchorDate: '2026-12-09', anchorAt: nowMs };
-  const evNormal = core.evaluateApiKeyBalance(entry, 25); // spent $15 -> $35 left (> $20 warn)
+  const evNormal = core.evaluateApiKeyBalance(entry, 25); // spent $15 -> $35 left (> $20 warn, 70%)
   assert.equal(evNormal.pillText, '$35.00');
+  assert.equal(evNormal.remainingFraction, 0.7);
+  assert.equal(evNormal.remainingPct, 70);
   assert.equal(evNormal.tone, 'normal');
 
-  const evWarn = core.evaluateApiKeyBalance(entry, 42.5); // spent $32.5 -> $17.50 left (<= $20 warn)
+  const evWarn = core.evaluateApiKeyBalance(entry, 42.5); // spent $32.5 -> $17.50 left (<= $20 warn, 35%)
   assert.equal(evWarn.pillText, '$17.50');
+  assert.equal(evWarn.remainingFraction, 0.35);
+  assert.equal(evWarn.remainingPct, 35);
   assert.equal(evWarn.tone, 'warn');
 
-  const evDepleted = core.evaluateApiKeyBalance(entry, 61.25); // spent $51.25 -> -$1.25 (<= 0 danger)
+  const evDepleted = core.evaluateApiKeyBalance(entry, 61.25); // spent $51.25 -> -$1.25 (<= 0 danger, clamped 0%)
   assert.equal(evDepleted.pillText, '-$1.25');
+  assert.equal(evDepleted.remainingFraction, 0);
+  assert.equal(evDepleted.remainingPct, 0);
   assert.equal(evDepleted.tone, 'danger');
 });
 
