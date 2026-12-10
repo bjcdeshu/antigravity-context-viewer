@@ -16,6 +16,7 @@
     resolveApiKeySlotId,
     computeStandardCostSinceDate,
     evaluateApiKeyBalance,
+    applyPostCompactionContext,
     formatResetTimeZh
   } = (globalThis.__AGContextMeterCore || {});
   const host = document.createElement('div');
@@ -56,7 +57,7 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.3.1';
+  const METER_VERSION = '3.3.2';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const QUOTA_RING_RADIUS = RING_RADIUS;
@@ -5399,6 +5400,14 @@
   applyTokenHistoryPayload(ANTIGRAVITY_TOKEN_DATA);
   void syncTokenHistoryFromHost();
 
+  function getEffectiveLatest() {
+    if (!state.latest) return null;
+    if (typeof applyPostCompactionContext === 'function' && state.scan?.session) {
+      return applyPostCompactionContext(state.latest, state.scan.session);
+    }
+    return state.latest;
+  }
+
   function updateRingAndBubble(d, session, pct, danger, stale, incomplete) {
     const ringFill = el('ring-fill');
     // 气泡文案先写入本地缓冲，再交给共享气泡（仅当前锚点为上下文胶囊时才落到 DOM）
@@ -5469,6 +5478,17 @@
       tipDetail.textContent = session
         ? `会话估算 ≈ ${fmtBubbleToken(session.total.low)}–${fmtBubbleToken(session.total.high)} token`
         : '正在等待后台更新统计数据';
+    } else if (d?.compactedSinceLastCall && d?.actual != null && d?.budget) {
+      const rawPct = pct != null ? pct : (d.actual / d.budget) * 100;
+      const usedRound = rawPct > 0 && rawPct < 1 ? 1 : Math.min(100, Math.max(0, Math.round(rawPct)));
+      const remRound = Math.max(0, 100 - usedRound);
+      tipTitle.textContent = '上下文窗口 · 已压缩';
+      tipPct.textContent = `约 ${usedRound}% 已用（剩余 ${remRound}%）`;
+      tipDetail.textContent = `压缩后约 ${fmtBubbleToken(d.actual)} token，共 ${fmtBubbleToken(d.budget)} · 下轮更新实测`;
+    } else if (d?.compactedSinceLastCall && d?.actual != null && !d?.budget) {
+      tipTitle.textContent = '上下文窗口 · 已压缩';
+      tipPct.textContent = '容量未知';
+      tipDetail.textContent = `压缩后约 ${fmtBubbleToken(d.actual)} token · 下轮更新实测`;
     } else if (d?.actual != null && d?.budget) {
       const rawPct = pct != null ? pct : (d.actual / d.budget) * 100;
       const usedRound = rawPct > 0 && rawPct < 1 ? 1 : Math.min(100, Math.max(0, Math.round(rawPct)));
@@ -5500,7 +5520,7 @@
   function syncContextBadgeText() {
     const ctxAmount = el('context-amount');
     if (!ctxAmount) return;
-    const d = state.latest;
+    const d = getEffectiveLatest();
     const session = state.scan?.session;
     const danger = d?.exceeded || d?.error;
     const isMinimal = state.layoutMode === 'minimal';
@@ -5525,10 +5545,11 @@
       }
     } else if (d?.actual != null) {
       const pctRound = pct != null ? (pct > 0 && pct < 1 ? 1 : Math.round(pct)) : null;
+      const prefix = d.compactedSinceLastCall ? '~' : '';
       if (isMinimal) {
-        ctxAmount.textContent = pctRound != null ? `${pctRound}%` : short(d.actual);
+        ctxAmount.textContent = pctRound != null ? `${prefix}${pctRound}%` : `${prefix}${short(d.actual)}`;
       } else {
-        ctxAmount.textContent = pctRound != null ? `${short(d.actual)} (${pctRound}%)` : short(d.actual);
+        ctxAmount.textContent = pctRound != null ? `${prefix}${short(d.actual)} (${pctRound}%)` : `${prefix}${short(d.actual)}`;
       }
     } else if (d?.estimate != null) {
       ctxAmount.textContent = `≈${short(d.estimate)}`;
@@ -5569,7 +5590,7 @@
     }
     ensureHostDocked();
 
-    const d = state.latest, session = state.scan?.session;
+    const d = getEffectiveLatest(), session = state.scan?.session;
     const stale = state.requestError || state.requestAt && Date.now() - state.requestAt > 20000;
     const incomplete = session?.unknownFiles > 0;
     const danger = d?.exceeded || d?.error;
@@ -5598,6 +5619,8 @@
             ? '全会话扫描未完成：' + state.scanError
             : incomplete
               ? `存在 ${session.unknownFiles} 个附件含未知内容；会话总量仍未计全，不能据此保证不会超限。`
+              : d?.compactedSinceLastCall
+                ? '已完成上下文压缩；当前为压缩后估算占用，下轮回复后更新为服务端实测值。'
               : d?.estimated
                 ? '只有客户端估算，附件等内容可能未计全；当前请求真实占用未知。'
                 : '请求用量与会话累计分别统计；会话 token 数始终为本地估算。';
@@ -5618,7 +5641,8 @@
       setHoverExtra(` · ${corpus}`);
     } else if (d?.actual != null) {
       const pctStr = pct != null ? ` (${pct.toFixed(0)}%)` : '';
-      el('amount').textContent = `${short(d.actual)}${pctStr}`;
+      const prefix = d.compactedSinceLastCall ? '~' : '';
+      el('amount').textContent = `${prefix}${short(d.actual)}${pctStr}`;
       const budgetStr = d?.budget ? ` / ${short(d.budget)}` : '';
       setHoverExtra(`${budgetStr} · ${corpus}`);
     } else {
@@ -5682,13 +5706,19 @@
         const remainVal = limitVal ? Math.max(0, limitVal - d.actual) : 0;
 
         if (keyBadge) {
-          if (pct >= 90) { keyBadge.textContent = '接近上限'; keyBadge.className = 'key-pill pill-danger'; }
+          if (d.compactedSinceLastCall) { keyBadge.textContent = '已压缩'; keyBadge.className = 'key-pill pill-muted'; }
+          else if (pct >= 90) { keyBadge.textContent = '接近上限'; keyBadge.className = 'key-pill pill-danger'; }
           else if (pct >= 75) { keyBadge.textContent = '偏高'; keyBadge.className = 'key-pill pill-warn'; }
           else { keyBadge.textContent = '正常'; keyBadge.className = 'key-pill pill-muted'; }
         }
-        if (keyUsed) keyUsed.textContent = `${short(d.actual)} (${pct.toFixed(1)}%)`;
+        if (keyUsed) keyUsed.textContent = `${d.compactedSinceLastCall ? '约 ' : ''}${short(d.actual)} (${pct.toFixed(1)}%)`;
         if (keyLimit) keyLimit.textContent = limitVal ? short(limitVal) : '—';
-        if (keyRemaining) keyRemaining.textContent = limitVal ? short(remainVal) : '—';
+        if (keyRemaining) keyRemaining.textContent = limitVal ? `${d.compactedSinceLastCall ? '约 ' : ''}${short(remainVal)}` : '—';
+      } else if (d?.compactedSinceLastCall && d?.actual != null) {
+        if (keyBadge) { keyBadge.textContent = '已压缩'; keyBadge.className = 'key-pill pill-muted'; }
+        if (keyUsed) keyUsed.textContent = `约 ${short(d.actual)}`;
+        if (keyLimit) keyLimit.textContent = d?.budget ? short(d.budget) : '—';
+        if (keyRemaining) keyRemaining.textContent = '—';
       } else {
         if (keyBadge) { keyBadge.textContent = d?.estimated ? '估算' : '读取中'; keyBadge.className = 'key-pill pill-muted'; }
         if (keyUsed) keyUsed.textContent = d?.estimate ? `约 ${short(d.estimate)}` : (session ? short(session.total.low) : '—');
@@ -5721,8 +5751,11 @@
       const compactions = Number(session?.compactionCount) || 0;
       if (compactNote) {
         if (compactions > 0) {
-          const freed = Number(session?.lastCompactionFreedTokens) || 0;
-          compactNote.textContent = `已压缩 ${compactions} 次${freed > 0 ? ` · 释放 ${short(freed)}` : ''}`;
+          const exactFreed = Number(session?.lastCompactionFreedTokens) || 0;
+          const estFreed = exactFreed > 0 ? 0 : (Number(d?.compactionFreedTokens) || 0);
+          const freed = exactFreed || estFreed;
+          const freedPrefix = estFreed > 0 ? '~' : '';
+          compactNote.textContent = `已压缩 ${compactions} 次${freed > 0 ? ` · 释放 ${freedPrefix}${short(freed)}` : ''}`;
           compactNote.title = `本会话已通过 /compact（检查点）压缩 ${compactions} 次${freed > 0 ? `，最近一次释放约 ${fmt(freed)} tokens` : ''}。构成比例仅统计压缩后仍在上下文中的内容；完整归档见「会话构成与诊断明细」。`;
           compactNote.hidden = false;
         } else {
@@ -5747,7 +5780,9 @@
           { id: 'bd-seg-tools', label: '工具定义', v: Number(nb.tools) || 0 },
           { id: 'bd-seg-assistant', label: '对话', v: Number(nb.messages) || 0 }
         ];
-        bdSource = '服务端实测的当前活动上下文构成';
+        bdSource = nb.source === 'compacted'
+          ? '压缩后的当前活动上下文构成（基于系统指令与压缩摘要估算，下轮回复后更新实测）'
+          : '服务端实测的当前活动上下文构成';
       } else if (ab && abTotal > 0) {
         segments = [
           { id: 'bd-seg-tools', label: '工具', v: Number(ab.toolResultTokens) || 0 },
@@ -5918,13 +5953,17 @@
 
     el('model').textContent = d?.model?.startsWith('MODEL_PLACEHOLDER') ? '模型标识：' + d.model : d?.model || '未返回模型信息';
     if (d?.rawModel && d.rawModel !== d.model) el('model').title = `原始标识：${d.rawModel}`;
-    el('request-status').textContent = d?.exceeded ? '输入超限（已失败）' : d?.error ? (d.errorClassification?.shortBadge ? `${d.errorClassification.shortBadge}（已失败）` : '已失败') : d?.status === 'reported' ? '已返回实际统计' : d?.status === 'estimated' ? '只有本地估算' : '等待统计，未确认执行状态';
-    el('actual').textContent = d?.actual != null ? token(d.actual) : d?.exceeded ? `>${fmt(d.serviceLimit || 0)}（实际总数未返回）` : '真实用量未知';
+    el('request-status').textContent = d?.exceeded ? '输入超限（已失败）' : d?.error ? (d.errorClassification?.shortBadge ? `${d.errorClassification.shortBadge}（已失败）` : '已失败') : d?.compactedSinceLastCall ? '已压缩（估算，下轮更新实测）' : d?.status === 'reported' ? '已返回实际统计' : d?.status === 'estimated' ? '只有本地估算' : '等待统计，未确认执行状态';
+    el('actual').textContent = d?.compactedSinceLastCall && d?.actual != null
+      ? `约 ${token(d.actual)}${d.preCompactionActual != null ? `（压缩前 ${fmt(d.preCompactionActual)}）` : ''}`
+      : d?.actual != null ? token(d.actual) : d?.exceeded ? `>${fmt(d.serviceLimit || 0)}（实际总数未返回）` : '真实用量未知';
     if (d?.exceeded && !d.serviceLimit) el('actual').textContent = '已超限；实际数值未知';
     el('estimate').textContent = d?.estimate ? `约 ${fmt(d.estimate)} · ${d.exceeded ? '已证实低估' : '仅供参考'}` : '未提供';
     el('budget').textContent = token(d?.budget);
     el('service-limit').textContent = d?.serviceLimit ? `${fmt(d.serviceLimit)}（仅该次错误证据）` : '本次没有服务端限制证据';
-    el('percent').textContent = d?.percent != null && !danger && !stale ? `${d.percent.toFixed(1)}%（相对 ${d.budget ? short(d.budget) : '服务端'} 预算）` : '不提供安全余量百分比';
+    el('percent').textContent = d?.percent != null && !danger && !stale
+      ? `${d.compactedSinceLastCall ? '约 ' : ''}${d.percent.toFixed(1)}%（${d.compactedSinceLastCall ? '压缩后估算，' : ''}相对 ${d.budget ? short(d.budget) : '服务端'} 预算）`
+      : '不提供安全余量百分比';
     el('session-total').textContent = session ? range(session.total) + (incomplete ? ' ＋ 未知内容' : '') : state.scanError ? '扫描未完成' : '扫描中…';
     el('characters').textContent = session ? fmt(session.total.chars) : '—';
     for (const name of ['user', 'assistant', 'thinking', 'tools', 'summaries']) el(name).textContent = session ? range(session.groups[name]) : '—';
@@ -6077,6 +6116,9 @@
         if (nextLatest.tokenBreakdown == null) {
           nextLatest.tokenBreakdown = !nextLatest.exceeded && prevLatest?.tokenBreakdown ? prevLatest.tokenBreakdown : null;
         }
+        if (nextLatest.lastStepIndex == null && prevLatest?.lastStepIndex != null) {
+          nextLatest.lastStepIndex = prevLatest.lastStepIndex;
+        }
         if (typeof resolveModelDisplayLabel === 'function') {
           const resolvedLbl = resolveModelDisplayLabel(nextLatest.rawModel || nextLatest.model || '', ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs);
           if (resolvedLbl) nextLatest.model = resolvedLbl;
@@ -6087,7 +6129,7 @@
       state.latest = withStepError(state.latest);
       renderFiles(scanData.session);
     } catch (e) { if (generation === state.generation && !state.disposed) state.scanError = e.message; }
-    finally { if (generation === state.generation && !state.disposed) { state.scanBusy = false; state.scanNext = Date.now() + (document.hidden ? 60000 : 20000); render(); } }
+    finally { if (generation === state.generation && !state.disposed) { state.scanBusy = false; state.scanNext = Date.now() + (document.hidden ? 60000 : 10000); render(); } }
   }
 
   let lastHistorySync = 0;
@@ -6194,7 +6236,7 @@
       applyLayoutMode(next);
       return state.layoutMode;
     },
-    snapshot: () => ({ route: state.route, count: state.count, latest: state.latest, scan: state.scan, requestError: state.requestError, scanError: state.scanError, scanBusy: state.scanBusy, layoutMode: state.layoutMode }),
+    snapshot: () => ({ route: state.route, count: state.count, latest: state.latest, effectiveLatest: getEffectiveLatest(), scan: state.scan, requestError: state.requestError, scanError: state.scanError, scanBusy: state.scanBusy, layoutMode: state.layoutMode }),
     dispose() {
       state.disposed = true;
       for (const controller of state.controllers) controller.abort();

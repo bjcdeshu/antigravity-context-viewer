@@ -611,7 +611,7 @@ async function collectDirect(origin, id, options = {}) {
   const previous = conversations.get(key);
   if (previous?.pending && !options.force) return previous.pending;
   if (options.force) filesCache.clear();
-  if (!options.force && previous?.result && Date.now() - previous.at < 12000) return previous.result;
+  if (!options.force && previous?.result && Date.now() - previous.at < 8000) return previous.result;
 
   const runTask = async () => {
     if (previous?.pending && options.force) {

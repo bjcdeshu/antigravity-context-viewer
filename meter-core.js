@@ -933,6 +933,13 @@
     else if (actual !== null) status = 'reported';
     else if (estimate > 0) status = 'estimated';
 
+    const stepIndices = Array.isArray(metadata?.stepIndices)
+      ? metadata.stepIndices.map(Number).filter(Number.isFinite)
+      : [];
+    const lastStepIndex = stepIndices.length > 0
+      ? Math.max(...stepIndices)
+      : number(m.chatStartMetadata?.startStepIndex);
+
     return {
       used: actual ?? (estimate > 0 ? estimate : null), actual, estimate: estimate > 0 ? estimate : null,
       budget: budget > 0 ? budget : null, serviceLimit, exceeded, network, error,
@@ -944,6 +951,7 @@
       model,
       rawModel: rawModelStr,
       tokenBreakdown,
+      lastStepIndex,
       status,
       speed
     };
@@ -1444,6 +1452,203 @@
     return Math.round(((Number(g.low) || 0) + (Number(g.high) || 0)) / 2);
   }
 
+  function utf8ByteLength(str) {
+    if (!str || typeof str !== 'string') return 0;
+    if (typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function') {
+      return Buffer.byteLength(str, 'utf8');
+    }
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(str).length;
+    }
+    return measure(str).bytes;
+  }
+
+  function isCheckpointStep(s) {
+    if (!s || typeof s !== 'object') return false;
+    return Boolean(s.checkpoint) || s.type === 'CHECKPOINT' || s.type === 'CORTEX_STEP_TYPE_CHECKPOINT';
+  }
+
+  function isCheckpointDone(s) {
+    if (!isCheckpointStep(s)) return false;
+    if (s.checkpoint && s.checkpoint.intentOnly === true) return false;
+    const raw = s.status;
+    if (raw === undefined || raw === null || raw === '') return true;
+    const st = String(raw).trim().toUpperCase();
+    return st === '3' || st === 'DONE' || st === 'CORTEX_STEP_STATUS_DONE';
+  }
+
+  function estimateCheckpointTokens(step) {
+    if (!isCheckpointDone(step)) return 0;
+    const cp = (step.checkpoint && typeof step.checkpoint === 'object') ? step.checkpoint : {};
+
+    // 1) SummaryTokens（对齐官方 compaction.SummaryTokens -> RequestTokens）
+    let summaryTokens = 0;
+    const u = extractStepUsageObj(step);
+    if (u && typeof u === 'object') {
+      const respOut = number(u.responseOutputTokens ?? u.response_output_tokens);
+      const out = number(u.outputTokens ?? u.output_tokens);
+      const think = number(u.thinkingOutputTokens ?? u.thinking_output_tokens);
+      if (respOut > 0) {
+        summaryTokens = Math.round(respOut);
+      } else if (out > 0 && think !== null && out >= think) {
+        summaryTokens = Math.round(out - think);
+      } else if (out > 0) {
+        summaryTokens = Math.round(out);
+      }
+    }
+    if (summaryTokens <= 0) {
+      const sumBytes =
+        utf8ByteLength(cp.userIntent) +
+        utf8ByteLength(cp.sessionSummary) +
+        utf8ByteLength(cp.codeChangeSummary);
+      summaryTokens = Math.floor(sumBytes / 4);
+    }
+
+    // 2) CarriedTokens（对齐官方 compaction.CarriedTokens：结转用户请求、产物/子代理/运行任务快照及累积段）
+    let carriedBytes = 0;
+    const addText = v => {
+      if (typeof v === 'string' && v) carriedBytes += utf8ByteLength(v);
+    };
+    const addRequestList = arr => {
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        if (typeof item === 'string') addText(item);
+        else if (item && typeof item === 'object') {
+          addText(item.text || item.request || item.content || item.userResponse || '');
+        }
+      }
+    };
+    if (Array.isArray(cp.capturedUserRequests) && cp.capturedUserRequests.length > 0) {
+      addRequestList(cp.capturedUserRequests);
+    } else if (Array.isArray(cp.userRequests) && cp.userRequests.length > 0) {
+      addRequestList(cp.userRequests);
+    }
+    addRequestList(cp.capturedParentMessages);
+
+    if (Array.isArray(cp.artifactSnapshots)) {
+      for (const a of cp.artifactSnapshots) {
+        if (!a || typeof a !== 'object') continue;
+        addText(a.name);
+        addText(a.path || a.uri);
+        addText(a.summary || a.description);
+      }
+    }
+    if (Array.isArray(cp.subagentSnapshots)) {
+      for (const sa of cp.subagentSnapshots) {
+        if (!sa || typeof sa !== 'object') continue;
+        addText(sa.conversationId || sa.id);
+        addText(sa.role || sa.typeName || sa.title);
+        addText(sa.summary || sa.status);
+        addText(sa.logAbsoluteUri || sa.logUri);
+      }
+    }
+    if (Array.isArray(cp.runningTaskSnapshots)) {
+      for (const rt of cp.runningTaskSnapshots) {
+        if (!rt || typeof rt !== 'object') continue;
+        addText(rt.id || rt.taskId);
+        addText(rt.command || rt.title || rt.summary || rt.status);
+      }
+    }
+    if (Array.isArray(cp.accumulatedSections)) {
+      for (const sec of cp.accumulatedSections) {
+        if (!sec || typeof sec !== 'object') continue;
+        addText(sec.key);
+        addText(sec.title);
+        if (Array.isArray(sec.entries)) {
+          for (const e of sec.entries) {
+            if (typeof e === 'string') addText(e);
+            else if (e && typeof e === 'object') {
+              addText(e.content || e.text || e.summary || e.path || '');
+            }
+          }
+        }
+      }
+    }
+
+    return summaryTokens + Math.floor(carriedBytes / 4);
+  }
+
+  function applyPostCompactionContext(latest, session) {
+    if (!latest || typeof latest !== 'object' || !session || typeof session !== 'object') return latest;
+    if (latest.exceeded || latest.error) return latest;
+    if (session.lastCheckpointDone === false) return latest;
+
+    const cpStep = number(session.lastCheckpointStepIdx);
+    const hasCp = session.lastCheckpointDone === true || (Number(session.compactionCount) > 0 && cpStep !== null);
+    if (!hasCp) return latest;
+
+    const genStep = number(latest.lastStepIndex);
+    let compactedSinceLastCall = false;
+    if (cpStep !== null && genStep !== null) {
+      compactedSinceLastCall = cpStep > genStep;
+    } else if (session.lastCheckpointDone === true && genStep === null && session.hasPostCheckpointPlannerTurn === false) {
+      compactedSinceLastCall = true;
+    }
+    if (!compactedSinceLastCall) return latest;
+
+    // 1) 系统指令与工具定义在压缩前后保持不变
+    let sysTokens = 0;
+    let toolDefTokens = 0;
+    const tb = latest.tokenBreakdown;
+    if (tb && typeof tb === 'object' && ((Number(tb.system) || 0) + (Number(tb.tools) || 0)) > 0) {
+      sysTokens = Math.max(0, Math.round(Number(tb.system) || 0));
+      toolDefTokens = Math.max(0, Math.round(Number(tb.tools) || 0));
+    } else if (session.activeBreakdown && ((Number(session.activeBreakdown.systemTokens) || 0) + (Number(session.activeBreakdown.toolDefTokens) || 0)) > 0) {
+      sysTokens = Math.max(0, Math.round(Number(session.activeBreakdown.systemTokens) || 0));
+      toolDefTokens = Math.max(0, Math.round(Number(session.activeBreakdown.toolDefTokens) || 0));
+    } else {
+      sysTokens = midEstimateTokens(session.groups?.system);
+      toolDefTokens = midEstimateTokens(session.groups?.definitions);
+    }
+
+    // 2) 压缩摘要 + 结转快照 + 压缩后新增活动消息
+    let cpTokens = Math.max(0, Math.round(number(session.lastCheckpointTokens) || 0));
+    if (cpTokens <= 0 && Array.isArray(session.turns) && cpStep !== null) {
+      // 兼容免重启热重载（旧主进程未输出 lastCheckpointTokens 时从 turns 读取该 CHECKPOINT 步的产出）
+      for (let i = session.turns.length - 1; i >= 0; i--) {
+        const t = session.turns[i];
+        if (t && number(t.stepIndex) === cpStep && (Number(t.output) || 0) > 0) {
+          cpTokens = Math.round(Number(t.output));
+          break;
+        }
+      }
+    }
+    if (cpTokens <= 0) {
+      cpTokens = midEstimateTokens(session.groups?.summaries);
+    }
+    const postActive = Math.max(0, Math.round(number(session.postCheckpointActiveTokens) || 0));
+    const convTokens = cpTokens + postActive;
+    const postCompactUsed = sysTokens + toolDefTokens + convTokens;
+    if (postCompactUsed <= 0) return latest;
+
+    const preCompactionActual = number(latest.actual);
+    const budget = number(latest.budget);
+    const percent = budget > 0 ? (postCompactUsed / budget) * 100 : null;
+    const compactionFreedTokens = preCompactionActual !== null && preCompactionActual > postCompactUsed
+      ? preCompactionActual - postCompactUsed
+      : 0;
+
+    return {
+      ...latest,
+      used: postCompactUsed,
+      actual: postCompactUsed,
+      estimate: postCompactUsed,
+      estimated: false,
+      compactedSinceLastCall: true,
+      preCompactionActual,
+      compactionFreedTokens,
+      percent,
+      tokenBreakdown: {
+        system: sysTokens,
+        tools: toolDefTokens,
+        messages: convTokens,
+        total: postCompactUsed,
+        source: 'compacted'
+      },
+      status: 'compacted'
+    };
+  }
+
   function analyzeSteps(steps = [], options = {}) {
     const list = Array.isArray(steps) ? steps : [];
     const groups = { user: empty(), assistant: empty(), thinking: empty(), tools: empty(), summaries: empty() };
@@ -1455,20 +1660,35 @@
     let compactionCount = 0;
     let lastCheckpointIdx = -1;
     let lastCheckpointStepIdx = -1;
+    let lastCheckpointDone = false;
+    let lastCheckpointTokens = 0;
     let preCheckpointMetadataIdx = -1;
     let cutStepIdx = -1;
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
       if (!s || typeof s !== 'object') continue;
       const sIdx = number(s.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? s.stepIndex ?? s.step_index) ?? i;
-      const mIdx = number(s.metadata?.sourceTrajectoryStepInfo?.metadataIndex);
-      const isCp = Boolean(s.checkpoint) || s.type === 'CHECKPOINT' || s.type === 'CORTEX_STEP_TYPE_CHECKPOINT';
+      const isCp = isCheckpointDone(s);
       if (isCp) {
         compactionCount++;
         lastCheckpointIdx = i;
+        lastCheckpointDone = true;
         const incEnd = number(s.checkpoint?.includedStepIndexEnd);
         lastCheckpointStepIdx = incEnd !== null ? Math.max(sIdx, incEnd) : sIdx;
         cutStepIdx = Math.max(cutStepIdx, i, incEnd !== null ? incEnd : i);
+      }
+    }
+    let hasPostCheckpointPlannerTurn = false;
+    if (lastCheckpointIdx >= 0) {
+      lastCheckpointTokens = estimateCheckpointTokens(list[lastCheckpointIdx]);
+      for (let j = lastCheckpointIdx + 1; j < list.length; j++) {
+        const s = list[j];
+        if (!s || typeof s !== 'object' || isCheckpointStep(s)) continue;
+        const sType = String(s.type || '');
+        if (s.plannerResponse || sType === 'PLANNER_RESPONSE' || sType === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' || extractStepPromptTokens(s) > 0) {
+          hasPostCheckpointPlannerTurn = true;
+          break;
+        }
       }
     }
     if (lastCheckpointIdx > 0) {
@@ -1640,6 +1860,9 @@
       toolResultTokens: midEstimateTokens(activeGroups.tools),
       thinkingTokens: midEstimateTokens(activeGroups.thinking)
     };
+    const postCheckpointActiveTokens = lastCheckpointIdx >= 0
+      ? (activeBreakdown.userTokens + activeBreakdown.assistantTokens + activeBreakdown.toolResultTokens + activeBreakdown.thinkingTokens)
+      : 0;
     return {
       groups,
       total,
@@ -1651,6 +1874,10 @@
       compactionCount,
       lastCompactionFreedTokens,
       lastCheckpointStepIdx,
+      lastCheckpointDone,
+      lastCheckpointTokens,
+      postCheckpointActiveTokens,
+      hasPostCheckpointPlannerTurn,
       preCheckpointMetadataIdx,
       activeBreakdown,
       turns,
@@ -1683,6 +1910,8 @@
     add,
     empty,
     analyzeSteps,
+    estimateCheckpointTokens,
+    applyPostCompactionContext,
     extractStepDateKey,
     parseDurationSec
   };

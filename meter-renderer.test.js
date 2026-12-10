@@ -1998,6 +1998,102 @@ test('v3.3.0 dual-mode 3rd capsule (#badge-quota): subscription 5h/7d bottleneck
   api.dispose();
 });
 
+test('v3.3.2: post-/compact context immediately drops from stale pre-compaction usage and recovers to exact server actual on next turn', async () => {
+  const s = session();
+  s.compactionCount = 1;
+  s.lastCompactionFreedTokens = 0;
+  s.lastCheckpointDone = true;
+  s.lastCheckpointStepIdx = 2058;
+  s.lastCheckpointTokens = 5000;
+  s.postCheckpointActiveTokens = 0;
+  s.hasPostCheckpointPlannerTurn = false;
+
+  let fakeNow = Date.now();
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
+
+  const h = harness(s, FakeDate);
+  const api = h.sandbox.__AGContextMeter;
+  h.finishScan();
+
+  // Polling still returns the pre-compaction generatorMetadata (step 2055, 346.4K / 1M = 35%)
+  h.pending[0].resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [{
+        stepIndices: [2055],
+        chatModel: {
+          usage: { inputTokens: 2226, cacheReadTokens: 343669, outputTokens: 510 },
+          chatStartMetadata: {
+            contextWindowMetadata: {
+              maxContextTokens: 1000000,
+              tokenBreakdown: {
+                groups: [
+                  { type: 'TOKEN_TYPE_SYSTEM_PROMPT', numTokens: 18000 },
+                  { type: 'TOKEN_TYPE_TOOLS', numTokens: 17000 },
+                  { type: 'TOKEN_TYPE_CHAT_MESSAGES', numTokens: 311405 }
+                ]
+              }
+            }
+          }
+        }
+      }]
+    })
+  });
+  await h.flush();
+
+  // Topbar must immediately reflect ~40K (4%) instead of stale 346.4K (35%)
+  assert.equal(h.elements.get('context-amount').textContent, '~40K (4%)');
+  assert.equal(h.elements.get('key-badge').textContent, '已压缩');
+  assert.equal(h.elements.get('key-used').textContent, '约 40K (4.0%)');
+  assert.equal(h.elements.get('key-limit').textContent, '1M');
+  assert.equal(h.elements.get('key-remaining').textContent, '约 960K');
+  assert.equal(h.elements.get('ctx-compact-note').hidden, false);
+  assert.equal(h.elements.get('ctx-compact-note').textContent, '已压缩 1 次 · 释放 ~306.4K');
+  assert.equal(h.elements.get('ctx-breakdown-text').textContent, '构成：系统指令 45% · 工具定义 43% · 对话 13%');
+  assert.equal(h.elements.get('request-status').textContent, '已压缩（估算，下轮更新实测）');
+  assert.match(h.elements.get('actual').textContent, /约 40,000 tokens（压缩前 346,405）/);
+  assert.equal(h.host.getAttribute('data-occupancy'), 'normal');
+
+  // Hover tooltip clearly indicates compacted estimate
+  h.elements.get('badge').trigger('mouseenter');
+  assert.equal(h.elements.get('ctx-tip-title').textContent, '上下文窗口 · 已压缩');
+  assert.equal(h.elements.get('ctx-tip-pct').textContent, '约 4% 已用（剩余 96%）');
+  assert.match(h.elements.get('ctx-tip-detail').textContent, /压缩后约 40k token，共 1M · 下轮更新实测/);
+  h.elements.get('badge').trigger('mouseleave');
+
+  // Snapshot preserves raw latest while exposing compacted effectiveLatest
+  assert.equal(api.snapshot().latest.actual, 346405);
+  assert.equal(api.snapshot().effectiveLatest.actual, 40000);
+  assert.equal(api.snapshot().effectiveLatest.compactedSinceLastCall, true);
+
+  // Next PLANNER_RESPONSE at step 2060 (> 2058) immediately switches back to real server reported count without waiting for rescan
+  fakeNow += 5000;
+  h.tick();
+  h.pending[h.pending.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [{
+        stepIndices: [2060],
+        chatModel: {
+          usage: { inputTokens: 41565, cacheReadTokens: 0, outputTokens: 862 },
+          chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } }
+        }
+      }]
+    })
+  });
+  await h.flush();
+
+  assert.equal(h.elements.get('context-amount').textContent, '42.4K (8%)');
+  assert.equal(h.elements.get('key-badge').textContent, '正常');
+  assert.equal(h.elements.get('request-status').textContent, '已返回实际统计');
+  assert.equal(api.snapshot().effectiveLatest.compactedSinceLastCall, undefined);
+
+  api.dispose();
+});
+
 
 
 

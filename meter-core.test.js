@@ -1993,6 +1993,113 @@ test('v3.3.0: normalizeQuotaSummary (5h/7d bottleneck, <=20% countdown, proto3 &
   assert.equal(evDepleted.tone, 'danger');
 });
 
+test('v3.3.2: estimateCheckpointTokens and applyPostCompactionContext immediately reflect compacted context until next planner turn', () => {
+  const core = require('./meter-core');
+
+  // 1) Pre-compaction generatorMetadata at step 2055 (346.4K on 1M budget with native system+tools breakdown)
+  const preLatest = core.summarize({
+    stepIndices: [2055],
+    chatModel: {
+      usage: { inputTokens: 2226, cacheReadTokens: 343669, outputTokens: 510 },
+      chatStartMetadata: {
+        contextWindowMetadata: {
+          maxContextTokens: 1000000,
+          tokenBreakdown: {
+            groups: [
+              { type: 'TOKEN_TYPE_SYSTEM_PROMPT', numTokens: 18000 },
+              { type: 'TOKEN_TYPE_TOOLS', numTokens: 17000 },
+              { type: 'TOKEN_TYPE_CHAT_MESSAGES', numTokens: 311405 }
+            ]
+          }
+        }
+      }
+    }
+  });
+  assert.equal(preLatest.actual, 346405);
+  assert.equal(preLatest.lastStepIndex, 2055);
+
+  // 2) Running or intentOnly checkpoint must NOT trigger post-compaction override
+  const runningSteps = [
+    { stepIndex: 2055, plannerResponse: { response: 'old reply' }, metadata: { modelUsage: { inputTokens: 2226, cacheReadTokens: 343669, outputTokens: 510 } } },
+    { stepIndex: 2058, type: 'CORTEX_STEP_TYPE_CHECKPOINT', status: 'CORTEX_STEP_STATUS_RUNNING', checkpoint: { sessionSummary: 'partial' } }
+  ];
+  const runningSess = core.analyzeSteps(runningSteps);
+  assert.equal(runningSess.lastCheckpointDone, false);
+  assert.equal(core.applyPostCompactionContext(preLatest, runningSess), preLatest);
+
+  const intentOnlySteps = [
+    { stepIndex: 2055, plannerResponse: { response: 'old reply' } },
+    { stepIndex: 2058, type: 'CORTEX_STEP_TYPE_CHECKPOINT', status: 'CORTEX_STEP_STATUS_DONE', checkpoint: { intentOnly: true, userIntent: 'fix bug' } }
+  ];
+  const intentSess = core.analyzeSteps(intentOnlySteps);
+  assert.equal(intentSess.lastCheckpointDone, false);
+  assert.equal(core.applyPostCompactionContext(preLatest, intentSess), preLatest);
+
+  // 3) Completed CHECKPOINT at step 2058 with modelUsage responseOutputTokens + carried userRequests/artifacts
+  const doneCpStep = {
+    stepIndex: 2058,
+    type: 'CORTEX_STEP_TYPE_CHECKPOINT',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: {
+      modelUsage: { inputTokens: 287455, outputTokens: 3518, thinkingOutputTokens: 89, responseOutputTokens: 3429 }
+    },
+    checkpoint: {
+      includedStepIndexEnd: 2058,
+      sessionSummary: 'Compacted summary',
+      userRequests: ['x'.repeat(4000)],
+      artifactSnapshots: [{ name: 'plan.md', path: 'C:/plan.md', summary: 'y'.repeat(2000) }]
+    }
+  };
+  const cpTok = core.estimateCheckpointTokens(doneCpStep);
+  // 3429 summary + floor((4000 + 7 + 10 + 2000) / 4) = 3429 + 1504 = 4933
+  assert.equal(cpTok, 3429 + Math.floor((4000 + 7 + 10 + 2000) / 4));
+
+  const postCpSess = core.analyzeSteps([
+    { stepIndex: 2055, plannerResponse: { response: 'old reply' }, metadata: { modelUsage: { inputTokens: 2226, cacheReadTokens: 343669, outputTokens: 510 } } },
+    doneCpStep
+  ]);
+  assert.equal(postCpSess.compactionCount, 1);
+  assert.equal(postCpSess.lastCheckpointDone, true);
+  assert.equal(postCpSess.lastCheckpointStepIdx, 2058);
+  assert.equal(postCpSess.lastCheckpointTokens, cpTok);
+  assert.equal(postCpSess.hasPostCheckpointPlannerTurn, false);
+
+  const effective = core.applyPostCompactionContext(preLatest, postCpSess);
+  assert.equal(effective.compactedSinceLastCall, true);
+  assert.equal(effective.status, 'compacted');
+  assert.equal(effective.preCompactionActual, 346405);
+  assert.equal(effective.actual, 18000 + 17000 + cpTok);
+  assert.equal(effective.compactionFreedTokens, 346405 - (18000 + 17000 + cpTok));
+  assert.equal(effective.tokenBreakdown.source, 'compacted');
+  assert.equal(effective.tokenBreakdown.messages, cpTok);
+  assert.ok(effective.percent < 5, 'Post-compaction percent must drop from 35% to ~4%');
+
+  // 4) Once next PLANNER_RESPONSE runs at step 2060 (> 2058), applyPostCompactionContext immediately yields to real server actual
+  const nextTurnLatest = core.summarize({
+    stepIndices: [2060],
+    chatModel: {
+      usage: { inputTokens: 41565, cacheReadTokens: 0, outputTokens: 862 },
+      chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } }
+    }
+  });
+  assert.equal(nextTurnLatest.lastStepIndex, 2060);
+  const afterNext = core.applyPostCompactionContext(nextTurnLatest, postCpSess);
+  assert.equal(afterNext, nextTurnLatest);
+  assert.equal(afterNext.actual, 42427);
+  assert.equal(afterNext.compactedSinceLastCall, undefined);
+
+  // 5) Hot-reload compatibility: pre-restart collector omitting lastCheckpointDone/lastCheckpointTokens still works via turns output
+  const legacyHotReloadSess = {
+    compactionCount: 1,
+    lastCheckpointStepIdx: 2058,
+    turns: [{ stepIndex: 2058, input: 287455, cache: 0, output: 3518 }],
+    groups: { summaries: core.measure('summary') }
+  };
+  const legacyEff = core.applyPostCompactionContext(preLatest, legacyHotReloadSess);
+  assert.equal(legacyEff.compactedSinceLastCall, true);
+  assert.equal(legacyEff.actual, 18000 + 17000 + 3518);
+});
+
 
 
 
