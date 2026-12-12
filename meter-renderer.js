@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  if (location.protocol !== 'https:' || location.hostname !== '127.0.0.1') return;
+  if ((location.protocol !== 'https:' && location.protocol !== 'http:') || location.hostname !== '127.0.0.1') return;
   globalThis.__AGContextMeter?.dispose();
   const {
     summarize,
@@ -57,7 +57,7 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.3.2';
+  const METER_VERSION = '3.3.3';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const QUOTA_RING_RADIUS = RING_RADIUS;

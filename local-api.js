@@ -84,7 +84,7 @@ function readTailUtf8(filePath, maxBytes = 65536) {
 
 function extractLocalOriginsFromLogText(logText) {
   if (!logText) return [];
-  const matches = [...String(logText).matchAll(/Local:\s+(https:\/\/127\.0\.0\.1:\d+)\//g)];
+  const matches = [...String(logText).matchAll(/Local:\s+(https?:\/\/127\.0\.0\.1:\d+)\//g)];
   const seen = new Set();
   const orderedNewestFirst = [];
   for (let i = matches.length - 1; i >= 0; i--) {
@@ -117,7 +117,7 @@ async function connect(options = {}) {
       if (port > 0) {
         const pages = JSON.parse(await request(`http://127.0.0.1:${port}/json/list`, null, null, 3000));
         const candidates = pages
-          .filter(item => item.type === 'page' && /^https:\/\/127\.0\.0\.1:\d+\//.test(item.url))
+          .filter(item => item.type === 'page' && /^https?:\/\/127\.0\.0\.1:\d+\//.test(item.url))
           .sort((a, b) => Number(isRemotePageTarget(a)) - Number(isRemotePageTarget(b)));
         for (const page of candidates) {
           if (isRemotePageTarget(page) && candidates.some(c => !isRemotePageTarget(c))) continue;

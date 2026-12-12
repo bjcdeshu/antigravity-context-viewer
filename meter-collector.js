@@ -3,6 +3,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
 const path = require('path');
+const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 const { performance } = require('perf_hooks');
@@ -161,8 +162,12 @@ async function resolvePythonAsync() {
 }
 
 // ============================================================================
-// Bounded Caches & Local HTTPS RPC Client
+// Bounded Caches & Local HTTP/HTTPS RPC Client
 // ============================================================================
+const LOCAL_ORIGIN_RE = /^https?:\/\/127\.0\.0\.1:\d+$/;
+function isLocalOrigin(origin) {
+  return typeof origin === 'string' && LOCAL_ORIGIN_RE.test(origin);
+}
 const MAX_FILES_CACHE = 512;
 const MAX_CONVERSATIONS_CACHE = 32;
 const filesCache = new Map();
@@ -190,15 +195,20 @@ const ALLOWED_LS_METHODS = new Set([
 ]);
 
 function request(origin, method, body, token, rawJsonText = false) {
+  if (!isLocalOrigin(origin)) {
+    return Promise.reject(new Error('无效本机服务地址'));
+  }
   if (method && !ALLOWED_LS_METHODS.has(method)) {
     return Promise.reject(new Error(`Disallowed Language Server method: ${method}`));
   }
   const url = method ? `${origin}/exa.language_server_pb.LanguageServerService/${method}` : origin + '/';
+  const isHttps = origin.startsWith('https://');
+  const transport = isHttps ? https : http;
   return new Promise((resolve, reject) => {
-    const req = https.request(
+    const req = transport.request(
       url,
       {
-        rejectUnauthorized: false,
+        ...(isHttps ? { rejectUnauthorized: false } : {}),
         method: method ? 'POST' : 'GET',
         headers: method ? { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-codeium-csrf-token': token } : {}
       },
@@ -418,7 +428,7 @@ const hostMetaByOrigin = new Map();
 const quotaStatusByOrigin = new Map();
 
 async function collectQuotaStatusAsync(origin, options = {}) {
-  if (!origin || !/^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) {
+  if (!isLocalOrigin(origin)) {
     throw new Error('无效本机服务地址');
   }
   const force = options.force === true;
@@ -525,7 +535,7 @@ async function collectQuotaStatusJsonAsync(origin, options = {}) {
 }
 
 async function fetchHostUserMeta(origin, force = false, csrfHint = '') {
-  if (!origin || !/^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) return null;
+  if (!isLocalOrigin(origin)) return null;
   const cleanHint = typeof csrfHint === 'string' ? csrfHint.trim() : '';
   const cached = hostMetaByOrigin.get(origin);
   if (
@@ -580,7 +590,7 @@ async function fetchHostUserMeta(origin, force = false, csrfHint = '') {
 }
 
 async function pollGeneratorMetadataJsonAsync(origin, id, offset = 0, options = {}) {
-  if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin) || !/^[a-f\d-]{36}$/i.test(id)) {
+  if (!isLocalOrigin(origin) || !/^[a-f\d-]{36}$/i.test(id)) {
     throw new Error('无效本机会话');
   }
   const csrfHint = typeof options.csrfToken === 'string' ? options.csrfToken.trim() : '';
@@ -606,7 +616,7 @@ async function pollGeneratorMetadataJsonAsync(origin, id, offset = 0, options = 
 }
 
 async function collectDirect(origin, id, options = {}) {
-  if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin) || !/^[a-f\d-]{36}$/i.test(id)) throw new Error('无效本机会话');
+  if (!isLocalOrigin(origin) || !/^[a-f\d-]{36}$/i.test(id)) throw new Error('无效本机会话');
   const key = `${origin}/${id}`;
   const previous = conversations.get(key);
   if (previous?.pending && !options.force) return previous.pending;
@@ -3364,7 +3374,7 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
   let attrIncomplete = false;
   const deferredConvIds = new Set();
 
-  if (origin && /^https:\/\/127\.0\.0\.1:\d+$/.test(origin)) {
+  if (isLocalOrigin(origin)) {
     const csrfHint = typeof options.csrfToken === 'string' ? options.csrfToken.trim() : '';
     const hostMeta = await fetchHostUserMeta(origin, options.force === true, csrfHint);
     if (!hostMeta || !hostMeta.csrfToken) {

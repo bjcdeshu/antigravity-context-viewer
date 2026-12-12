@@ -2094,6 +2094,60 @@ test('v3.3.2: post-/compact context immediately drops from stale pre-compaction 
   api.dispose();
 });
 
+test('v3.3.3: renderer mounts normally on Antigravity v2.40+ http://127.0.0.1 origin and still rejects non-loopback hosts', () => {
+  const createProbeSandbox = (protocol, hostname) => {
+    const el = () => ({
+      style: { setProperty() {}, removeProperty() {}, getPropertyValue() { return ''; } },
+      children: [],
+      hidden: false,
+      textContent: '',
+      addEventListener() {},
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      remove() {},
+      appendChild() {},
+      replaceChildren() {},
+      getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
+    });
+    const host = el();
+    host.attachShadow = () => ({ set innerHTML(_v) {}, getElementById: () => el() });
+    let first = true;
+    const sandbox = {
+      location: { protocol, hostname, port: '23054', pathname: '/c/11111111-1111-1111-1111-111111111111' },
+      document: {
+        createElement: () => { if (first) { first = false; return host; } return el(); },
+        documentElement: { appendChild() {} },
+        addEventListener() {},
+        removeEventListener() {},
+        hidden: false
+      },
+      window: { __APP_CONFIG__: { csrfToken: 'test' }, contextMeterAPI: { scan: () => new Promise(() => {}) } },
+      __AGContextMeterCore: core,
+      AbortController,
+      Date,
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: () => 1,
+      clearInterval() {},
+      fetch: () => new Promise(() => {})
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(source, sandbox);
+    return sandbox;
+  };
+
+  const httpLocal = createProbeSandbox('http:', '127.0.0.1');
+  assert.equal(httpLocal.__AGContextMeter?.version, '3.3.3');
+  httpLocal.__AGContextMeter.dispose();
+
+  const remoteHost = createProbeSandbox('http:', 'example.com');
+  assert.equal(remoteHost.__AGContextMeter, undefined);
+
+  const fileProto = createProbeSandbox('file:', '127.0.0.1');
+  assert.equal(fileProto.__AGContextMeter, undefined);
+});
+
 
 
 

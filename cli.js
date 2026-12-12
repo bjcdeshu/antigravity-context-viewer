@@ -64,8 +64,8 @@ function getLatestLoggedOrigin() {
         const buf = Buffer.allocUnsafe(readLen);
         fs.readSync(fd, buf, 0, readLen, st.size - readLen);
         const txt = buf.toString('utf8');
-        // Match both v2.33 `Local: https://127.0.0.1:PORT/` and v2.34 `[AuthBootstrap] Loading Hub window URL: https://127.0.0.1:PORT/`
-        const authBootMatches = [...txt.matchAll(/Loading Hub window URL:\s+(https:\/\/127\.0\.0\.1:\d+)\//g)];
+        // Match v2.33 `Local: https://127.0.0.1:PORT/`, v2.34–2.39 `https://`, and v2.40+ `http://` Hub URLs
+        const authBootMatches = [...txt.matchAll(/Loading Hub window URL:\s+(https?:\/\/127\.0\.0\.1:\d+)\//g)];
         if (authBootMatches.length) return authBootMatches[authBootMatches.length - 1][1];
         const origins = extractLocalOriginsFromLogText(txt);
         if (origins.length) return origins[0];
@@ -159,7 +159,7 @@ async function queryLiveWindow() {
       req.on('error', reject);
     });
     const candidates = pages
-      .filter(p => p.type === 'page' && /^https:\/\/127\.0\.0\.1:\d+\//.test(p.url) && !isRemotePageTarget(p));
+      .filter(p => p.type === 'page' && /^https?:\/\/127\.0\.0\.1:\d+\//.test(p.url) && !isRemotePageTarget(p));
     let target = candidates[0] || null;
     for (const candidate of candidates) {
       if (await probeLocalAppOrigin(new URL(candidate.url).origin)) {

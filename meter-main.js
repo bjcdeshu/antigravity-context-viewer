@@ -76,7 +76,7 @@ exports.ensureProxyEnvironment = ensureProxyEnvironment;
 
 let cachedMeterSource = '';
 let cachedMeterMtimeKey = '';
-let cachedMeterVersion = '3.3.2';
+let cachedMeterVersion = '3.3.3';
 function getMeterSource(forceReload = false) {
   try {
     const corePath = path.join(activeRuntimeRoot, 'meter-core.js');
@@ -185,7 +185,7 @@ function isAuxiliaryInternalUrl(rawUrl) {
 }
 
 function isLocalHubOriginUrl(rawUrl) {
-  return /^https:\/\/127\.0\.0\.1:\d+\//.test(String(rawUrl || ''));
+  return /^https?:\/\/127\.0\.0\.1:\d+\//.test(String(rawUrl || ''));
 }
 
 function isLocalWebContentsTarget(wc, opts = {}) {
@@ -229,7 +229,7 @@ function isLocalMainFrameSender(event, opts = {}) {
     }
     const rawUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || '';
     const url = new URL(rawUrl);
-    if (url.protocol !== 'https:' || url.hostname !== '127.0.0.1') return null;
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.hostname !== '127.0.0.1' || !url.port) return null;
     if (event.senderFrame && event.sender?.mainFrame && event.senderFrame !== event.sender.mainFrame) return null;
     const activeLsOrigin = getActiveLsOrigin(opts);
     if (activeLsOrigin && url.origin !== activeLsOrigin) return null;

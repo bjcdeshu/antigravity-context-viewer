@@ -8,9 +8,14 @@ try {
   const isSshWindow = argv.some(a => a === '--agy-backend=ssh' || String(a).startsWith('--agy-backend=ssh'));
   const isMainFrame = process.isMainFrame !== false;
   const loc = typeof globalThis.location === 'object' && globalThis.location ? globalThis.location : null;
-  const isLocalHttpsOrigin = Boolean(loc && loc.protocol === 'https:' && loc.hostname === '127.0.0.1');
+  const isLocalHubOrigin = Boolean(
+    loc &&
+    (loc.protocol === 'https:' || loc.protocol === 'http:') &&
+    loc.hostname === '127.0.0.1' &&
+    Boolean(loc.port)
+  );
 
-  if (isMainFrame && !isSshWindow && isLocalHttpsOrigin && contextBridge && ipcRenderer) {
+  if (isMainFrame && !isSshWindow && isLocalHubOrigin && contextBridge && ipcRenderer) {
     try {
       contextBridge.exposeInMainWorld('contextMeterAPI', {
         scan: (id, force) => ipcRenderer.invoke('context-meter:scan', id, force === true),

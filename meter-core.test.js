@@ -2100,6 +2100,175 @@ test('v3.3.2: estimateCheckpointTokens and applyPostCompactionContext immediatel
   assert.equal(legacyEff.actual, 18000 + 17000 + 3518);
 });
 
+test('v3.3.3: Antigravity v2.40+ local HTTP loopback origin works end-to-end across auth, IPC, preload, collector, and log discovery', async () => {
+  const fs = require('node:fs');
+  const http = require('node:http');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const { getActiveLsOrigin, getSyncLsAuth, resolveLsAuth } = require('./auth-provider');
+  const { isLocalMainFrameSender, getWindowWebContents } = require('./meter-main');
+  const { pollGeneratorMetadataJsonAsync, collectQuotaStatusJsonAsync } = require('./meter-collector');
+  const { extractLocalOriginsFromLogText } = require('./local-api');
+
+  // 1) authBootstrap with v2.40 http://127.0.0.1:<port> matches exact origin & rejects wrong protocol/port
+  const v240AuthBootstrap = {
+    getActiveLsCsrfToken: () => 'csrf-v240-http-token',
+    getActiveLsPort: () => 23054,
+    getActiveLsBaseUrl: () => 'http://127.0.0.1:23054'
+  };
+  assert.equal(getActiveLsOrigin({ authBootstrap: v240AuthBootstrap }), 'http://127.0.0.1:23054');
+  assert.equal(
+    getSyncLsAuth('http://127.0.0.1:23054', { authBootstrap: v240AuthBootstrap })?.csrfToken,
+    'csrf-v240-http-token'
+  );
+  assert.equal(
+    getSyncLsAuth('https://127.0.0.1:23054', { authBootstrap: v240AuthBootstrap }),
+    null,
+    'Must reject protocol mismatch when active LS is HTTP'
+  );
+  assert.equal(
+    getSyncLsAuth('http://127.0.0.1:23055', { authBootstrap: v240AuthBootstrap }),
+    null,
+    'Must reject port mismatch on local HTTP'
+  );
+  // Fallback when only getActiveLsPort + constants.WINDOW_ORIGIN are available
+  assert.equal(
+    getActiveLsOrigin({
+      authBootstrap: { getActiveLsCsrfToken: () => 'tok', getActiveLsPort: () => 23054 },
+      constants: { WINDOW_ORIGIN: 'http://127.0.0.1' }
+    }),
+    'http://127.0.0.1:23054'
+  );
+  const resolved = await resolveLsAuth('http://127.0.0.1:23054', null, { authBootstrap: v240AuthBootstrap });
+  assert.equal(resolved?.source, 'authBootstrap');
+  assert.equal(resolved?.csrfToken, 'csrf-v240-http-token');
+
+  // 2) meter-main window detection & IPC sender validation for http://127.0.0.1:<port>
+  const defaultSes = { id: 'default' };
+  const sshSes = { id: 'persist:remote-ssh' };
+  const httpMainFrame = { url: 'http://127.0.0.1:23054/c/11111111-1111-1111-1111-111111111111' };
+  const httpHubWc = {
+    isDestroyed: () => false,
+    session: defaultSes,
+    mainFrame: httpMainFrame,
+    getURL: () => httpMainFrame.url
+  };
+  const win = { isDestroyed: () => false, contentView: { children: [{ webContents: httpHubWc }] } };
+  assert.equal(getWindowWebContents(win, { defaultSession: defaultSes }), httpHubWc);
+  assert.equal(
+    isLocalMainFrameSender(
+      { sender: httpHubWc, senderFrame: httpMainFrame },
+      { authBootstrap: v240AuthBootstrap, defaultSession: defaultSes }
+    )?.origin,
+    'http://127.0.0.1:23054'
+  );
+  // Must still reject portless http://127.0.0.1/, wrong port, wrong protocol, and SSH session
+  const portlessFrame = { url: 'http://127.0.0.1/c/11111111-1111-1111-1111-111111111111' };
+  const portlessWc = { isDestroyed: () => false, session: defaultSes, mainFrame: portlessFrame, getURL: () => portlessFrame.url };
+  assert.equal(isLocalMainFrameSender({ sender: portlessWc, senderFrame: portlessFrame }, { defaultSession: defaultSes }), null);
+  const sshHttpWc = { isDestroyed: () => false, session: sshSes, mainFrame: httpMainFrame, getURL: () => httpMainFrame.url };
+  assert.equal(
+    isLocalMainFrameSender(
+      { sender: sshHttpWc, senderFrame: httpMainFrame },
+      { authBootstrap: v240AuthBootstrap, defaultSession: defaultSes }
+    ),
+    null
+  );
+
+  // 3) meter-preload exposes contextMeterAPI on local http://127.0.0.1:<port> & https://127.0.0.1:<port>, blocks external/SSH/portless
+  const preloadSrc = fs.readFileSync(path.join(__dirname, 'meter-preload.js'), 'utf8');
+  const runPreload = (loc, argv = [], isMainFrame = true) => {
+    const exposed = {};
+    const sandbox = {
+      location: loc,
+      globalThis: null,
+      process: { argv, isMainFrame },
+      require: id => {
+        if (id !== 'electron') throw new Error(`unexpected require ${id}`);
+        return {
+          contextBridge: { exposeInMainWorld: (name, api) => { exposed[name] = api; } },
+          ipcRenderer: { invoke: () => Promise.resolve() }
+        };
+      }
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(preloadSrc, sandbox);
+    return exposed;
+  };
+  assert.equal(typeof runPreload({ protocol: 'http:', hostname: '127.0.0.1', port: '23054' }).contextMeterAPI?.scan, 'function');
+  assert.equal(typeof runPreload({ protocol: 'https:', hostname: '127.0.0.1', port: '20188' }).contextMeterAPI?.scan, 'function');
+  assert.equal(runPreload({ protocol: 'http:', hostname: '127.0.0.1', port: '' }).contextMeterAPI, undefined);
+  assert.equal(runPreload({ protocol: 'http:', hostname: 'example.com', port: '8080' }).contextMeterAPI, undefined);
+  assert.equal(runPreload({ protocol: 'http:', hostname: '127.0.0.1', port: '23054' }, ['--agy-backend=ssh']).contextMeterAPI, undefined);
+
+  // 4) local-api extractLocalOriginsFromLogText parses mixed v2.39 https:// and v2.40 http:// entries
+  const mixedLog = [
+    '[2026-12-12 10:33:46]   Local:       https://127.0.0.1:20188/',
+    '[2026-12-12 12:59:28]   Local:       http://127.0.0.1:23813/',
+    '[2026-12-12 13:00:21]   Local:       http://127.0.0.1:23054/'
+  ].join('\n');
+  assert.deepEqual(extractLocalOriginsFromLogText(mixedLog), [
+    'http://127.0.0.1:23054',
+    'http://127.0.0.1:23813',
+    'https://127.0.0.1:20188'
+  ]);
+
+  // 5) meter-collector live loopback HTTP RPC succeeds without ERR_INVALID_PROTOCOL
+  const srv = http.createServer((req, res) => {
+    const token = req.headers['x-codeium-csrf-token'];
+    if (token !== 'csrf-v240-http-token') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unauthenticated' }));
+      return;
+    }
+    if (req.url === '/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        generatorMetadata: [{
+          stepIndices: [3],
+          chatModel: { usage: { inputTokens: 12345, outputTokens: 250 } }
+        }]
+      }));
+      return;
+    }
+    if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ userStatus: { userTier: { id: 'pro', name: 'Pro' }, cascadeModelConfigData: { clientModelConfigs: [] } } }));
+      return;
+    }
+    if (req.url === '/exa.language_server_pb.LanguageServerService/GetGeminiApiKeyStatus') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ active: true, hasSavedKey: true, supported: true, savedKeyLength: 39, savedKeySuffix: 'ABCD' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const httpOrigin = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const metaOut = await pollGeneratorMetadataJsonAsync(
+      httpOrigin,
+      '64f0cef6-1c40-49db-81ca-d33d09f04e94',
+      0,
+      { csrfToken: 'csrf-v240-http-token' }
+    );
+    const parsedMeta = JSON.parse(metaOut.json);
+    assert.equal(parsedMeta.generatorMetadata[0].chatModel.usage.inputTokens, 12345);
+
+    const quotaOut = await collectQuotaStatusJsonAsync(httpOrigin, {
+      force: true,
+      csrfToken: 'csrf-v240-http-token'
+    });
+    const parsedQuota = JSON.parse(quotaOut.json);
+    assert.equal(parsedQuota.apiKeyStatus.active, true);
+    assert.equal(parsedQuota.apiKeyStatus.savedKeySuffix, 'ABCD');
+    assert.equal(parsedQuota.userTier.name, 'Pro');
+  } finally {
+    await new Promise(resolve => srv.close(resolve));
+  }
+});
+
 
 
 

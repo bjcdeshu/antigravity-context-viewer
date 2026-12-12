@@ -45,7 +45,7 @@ async function tryHotDispose() {
       req.on('error', reject);
     });
     const targets = pages.filter(
-      p => p.type === 'page' && /^https:\/\/127\.0\.0\.1:\d+\//.test(p.url) && !isRemotePageTarget(p)
+      p => p.type === 'page' && /^https?:\/\/127\.0\.0\.1:\d+\//.test(p.url) && !isRemotePageTarget(p)
     );
     for (const target of targets) {
       const ws = new WebSocket(target.webSocketDebuggerUrl);

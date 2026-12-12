@@ -192,7 +192,7 @@ async function tryHotInject(options = {}) {
       req.on('error', reject);
     });
     const candidateTargets = pages.filter(
-      p => p.type === 'page' && /^https:\/\/127\.0\.0\.1:\d+\//.test(p.url) && !isRemotePageTarget(p)
+      p => p.type === 'page' && /^https?:\/\/127\.0\.0\.1:\d+\//.test(p.url) && !isRemotePageTarget(p)
     );
     const targets = [];
     const verifiedOrigins = new Map();

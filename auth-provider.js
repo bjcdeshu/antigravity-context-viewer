@@ -14,6 +14,15 @@ function normalizeOrigin(rawUrl) {
   return null;
 }
 
+function getHostWindowOrigin(opts = {}) {
+  try {
+    const constants = opts.constants ?? getCachedHostModule('constants', opts);
+    const raw = typeof constants?.WINDOW_ORIGIN === 'string' ? constants.WINDOW_ORIGIN.trim().replace(/\/+$/, '') : '';
+    if (raw === 'http://127.0.0.1' || raw === 'https://127.0.0.1') return raw;
+  } catch {}
+  return 'https://127.0.0.1';
+}
+
 function getActiveLsOrigin(opts = {}) {
   const mod = opts.authBootstrap
     ?? getCachedHostModule('authBootstrap', opts)
@@ -23,7 +32,7 @@ function getActiveLsOrigin(opts = {}) {
     const rawBase = typeof mod.getActiveLsBaseUrl === 'function'
       ? mod.getActiveLsBaseUrl()
       : (typeof mod.getActiveLsPort === 'function' && mod.getActiveLsPort() > 0
-        ? `https://127.0.0.1:${mod.getActiveLsPort()}`
+        ? `${getHostWindowOrigin(opts)}:${mod.getActiveLsPort()}`
         : null);
     return normalizeOrigin(rawBase);
   } catch {
@@ -52,7 +61,7 @@ function getSyncLsAuth(expectedOrigin, opts = {}) {
       const rawBase = typeof mod.getActiveLsBaseUrl === 'function'
         ? mod.getActiveLsBaseUrl()
         : (typeof mod.getActiveLsPort === 'function' && mod.getActiveLsPort() > 0
-          ? `https://127.0.0.1:${mod.getActiveLsPort()}`
+          ? `${getHostWindowOrigin(opts)}:${mod.getActiveLsPort()}`
           : null);
       const lsOrigin = normalizeOrigin(rawBase);
       if (token && lsOrigin === normExpected) {
