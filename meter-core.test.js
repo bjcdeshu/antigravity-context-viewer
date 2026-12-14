@@ -2269,6 +2269,475 @@ test('v3.3.3: Antigravity v2.40+ local HTTP loopback origin works end-to-end acr
   }
 });
 
+test('v3.4.0: per-turn v3 API Key ledger prevents double-counting, excludes non-Gemini models, applies actual promo rates, self-corrects downward, migrates v2 slots, and compacts old turns', () => {
+  const {
+    isGeminiApiKeyModel,
+    anchorApiKeyLedgerSlot,
+    reconcileApiKeyLedgerStore,
+    evaluateApiKeyBalance
+  } = require('./meter-core');
+  const {
+    extractRecentGeminiTurnsFromAttrCache,
+    extractGeminiTurnsFromLiveRows
+  } = require('./meter-collector');
+
+  // 1) Gemini family filter strictly includes Gemini models and excludes Claude / GPT / unattributed
+  assert.equal(isGeminiApiKeyModel('gemini-4-carbon'), true);
+  assert.equal(isGeminiApiKeyModel('gemini-4-neon'), true);
+  assert.equal(isGeminiApiKeyModel('gemini-4-hydrogen'), true);
+  assert.equal(isGeminiApiKeyModel('gemini-pro-orchestrator'), true);
+  assert.equal(isGeminiApiKeyModel('gemini-3.8-flash'), true);
+  assert.equal(isGeminiApiKeyModel('MODEL_PLACEHOLDER_M427'), true);
+  assert.equal(isGeminiApiKeyModel('MODEL_PLACEHOLDER_M535'), true);
+  assert.equal(isGeminiApiKeyModel('claude-opus-5-5'), false);
+  assert.equal(isGeminiApiKeyModel('claude-sonnet-5-5'), false);
+  assert.equal(isGeminiApiKeyModel('gpt-oss-120b'), false);
+  assert.equal(isGeminiApiKeyModel('unattributed'), false);
+
+  // 2) extractRecentGeminiTurnsFromAttrCache filters out Claude and uses actual promo price for gemini-3.8-flash (through 2026-12-31)
+  const attrCache = {
+    cascadeModelConfigs: [],
+    conversations: {
+      'conv-1': {
+        items: [
+          ['rid-old', 'gemini-4-carbon', '2026-12-01', 1000000, 0, 100000], // >7d ago -> skipped
+          ['rid-claude', 'claude-opus-5-5', '2026-12-14', 1000000, 0, 100000], // non-Gemini -> skipped
+          ['rid-flash', 'gemini-3.8-flash', '2026-12-14', 1000000, 0, 100000], // promo $0.75 + $0.375 = $1.125 (NOT 2x $2.25!)
+          ['rid-neon', 'gemini-4-neon', '2026-12-14', 100000, 0, 10000] // $0.30 + $0.15 = $0.45
+        ]
+      }
+    }
+  };
+  const extracted = extractRecentGeminiTurnsFromAttrCache(attrCache, 7, '2026-12-14');
+  assert.equal(extracted.turns.length, 2);
+  const byKey = new Map(extracted.turns.map(([k, dk, c]) => [k, { dk, c }]));
+  assert.equal(byKey.has('conv-1:rid-claude'), false);
+  assert.equal(byKey.has('conv-1:rid-old'), false);
+  assert.equal(byKey.get('conv-1:rid-flash').c, 1.125);
+  assert.equal(byKey.get('conv-1:rid-neon').c, 0.45);
+
+  const liveExtracted = extractGeminiTurnsFromLiveRows('conv-1', [
+    { rid: 'rid-claude', rawModel: 'Claude Opus 5.5', input: 1000000, cache: 0, output: 100000, dateKey: '2026-12-14' },
+    { rid: 'rid-neon', rawModel: 'MODEL_PLACEHOLDER_M532', input: 100000, cache: 0, output: 10000, dateKey: '2026-12-14' }
+  ], [], '2026-12-14');
+  assert.equal(liveExtracted.length, 1);
+  assert.deepEqual(liveExtracted[0], ['conv-1:rid-neon', '2026-12-14', 0.45]);
+
+  // 3) Anchor at T0 with existing pre-anchor turn 'conv-1:pre-1' -> pre-anchor turn must NEVER bill
+  const akA = { active: true, hasSavedKey: true, supported: true, savedKeyLength: 53, savedKeySuffix: '8g' };
+  const akSub = { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '' };
+  let { store } = anchorApiKeyLedgerSlot(null, {
+    slotId: '53:8g',
+    anchorBalanceUSD: 75,
+    warnThresholdUSD: 25,
+    turns: [['conv-1:pre-1', '2026-12-14', 4.00]],
+    turnsReady: true,
+    extraBaselineTurnKeys: ['conv-1:pre-live-just-finished'],
+    isActiveSlot: true,
+    todayKey: '2026-12-14',
+    nowMs: 1797200000000
+  });
+  assert.equal(store.slots['53:8g'].spentUSD, 0);
+
+  // Live poll sees new turn 'conv-1:t1' ($0.60) + pre-anchor turns -> bills $0.60
+  let r = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: akA,
+    liveTurns: [
+      ['conv-1:pre-1', '2026-12-14', 8.00], // retroactively repriced pre-anchor turn -> STILL ignored!
+      ['conv-1:pre-live-just-finished', '2026-12-14', 1.20], // extraBaselineTurnKeys -> STILL ignored!
+      ['conv-1:t1', '2026-12-14', 0.60]
+    ],
+    turnsReady: false,
+    todayKey: '2026-12-14'
+  });
+  store = r.store;
+  assert.equal(store.slots['53:8g'].spentUSD, 0.6);
+
+  // Disk attrCache catches up with the EXACT SAME 'conv-1:t1' ($0.60) + subagent 'sub-1:s1' ($0.40) -> NO double-counting ($1.00 total, not $1.60!)
+  r = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: akA,
+    turns: [
+      ['conv-1:pre-1', '2026-12-14', 8.00],
+      ['conv-1:t1', '2026-12-14', 0.60],
+      ['sub-1:s1', '2026-12-14', 0.40]
+    ],
+    turnsReady: true,
+    todayKey: '2026-12-14'
+  });
+  store = r.store;
+  assert.equal(store.slots['53:8g'].spentUSD, 1.0);
+
+  // Downward self-correction: if 'conv-1:t1' is corrected from $0.60 -> $0.35, spentUSD drops to $0.75 (never ratchets!)
+  r = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: akA,
+    turns: [
+      ['conv-1:t1', '2026-12-14', 0.35],
+      ['sub-1:s1', '2026-12-14', 0.40]
+    ],
+    turnsReady: true,
+    todayKey: '2026-12-14'
+  });
+  store = r.store;
+  assert.equal(store.slots['53:8g'].spentUSD, 0.75);
+  assert.equal(evaluateApiKeyBalance(store.slots['53:8g']).remainingUSD, 74.25);
+
+  // 4) Switch to subscription -> spend $12 on subscription -> switch back to Key A -> Key A must NOT bill the $12!
+  store = reconcileApiKeyLedgerStore(store, { apiKeyStatus: akSub, todayKey: '2026-12-14' }).store;
+  assert.equal(store.lastActiveMode, 'subscription');
+  store = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: akA,
+    turns: [
+      ['conv-1:t1', '2026-12-14', 0.35],
+      ['sub-1:s1', '2026-12-14', 0.40],
+      ['conv-sub:sub-turn', '2026-12-14', 12.00]
+    ],
+    turnsReady: true,
+    todayKey: '2026-12-14'
+  }).store;
+  assert.equal(store.slots['53:8g'].spentUSD, 0.75);
+  assert.equal(store.slots['53:8g'].carriedSpentUSD, 0.75);
+
+  // New turn after switching back to Key A bills cleanly on top of carriedSpentUSD ($0.75 + $2.25 = $3.00)
+  store = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: akA,
+    turns: [
+      ['conv-sub:sub-turn', '2026-12-14', 12.00],
+      ['conv-2:after-back', '2026-12-14', 2.25]
+    ],
+    turnsReady: true,
+    todayKey: '2026-12-14'
+  }).store;
+  assert.equal(store.slots['53:8g'].spentUSD, 3.0);
+
+  // 5) Multi-day compaction (3 days later on 2026-12-17): 2026-12-14 turn rolls into settledSpentUSD, total stays $3.00
+  store = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: akA,
+    turns: [
+      ['conv-2:after-back', '2026-12-14', 2.25],
+      ['conv-3:day17', '2026-12-17', 1.50]
+    ],
+    turnsReady: true,
+    todayKey: '2026-12-17'
+  }).store;
+  assert.equal(store.slots['53:8g'].spentUSD, 4.5);
+  assert.equal(store.slots['53:8g'].settledSpentUSD, 2.25);
+  assert.equal(store.slots['53:8g'].settledBeforeDate, '2026-12-15');
+  assert.equal(Object.keys(store.slots['53:8g'].billedTurns).length, 1);
+
+  // 6) Legacy v2 slot migration (like existing 53:8g): preserves spentUSD into carriedSpentUSD without re-billing old day
+  const legacyV2 = {
+    lastActiveMode: 'subscription',
+    slots: {
+      '53:8g': {
+        anchorBalanceUSD: 75,
+        warnThresholdUSD: 25,
+        spentUSD: 10.5,
+        cursorDate: '2026-12-12',
+        cursorCostUSD: 29.3,
+        anchorDate: '2026-12-12',
+        anchorAt: 1797041474045,
+        hidden: false
+      }
+    }
+  };
+  const migrated = reconcileApiKeyLedgerStore(legacyV2, {
+    apiKeyStatus: akA,
+    turns: [['conv-old:x1', '2026-12-14', 9.0]],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-14'
+  }).store;
+  assert.equal(migrated.slots['53:8g'].ledgerVersion, 3);
+  assert.equal(migrated.slots['53:8g'].carriedSpentUSD, 10.5);
+  assert.equal(migrated.slots['53:8g'].spentUSD, 10.5);
+
+  // 7) Regression [P1-2]: Unversioned legacy v2 slot ALREADY ACTIVE (same modeTag, no pendingBaseline) migrates cleanly without throwing!
+  const legacyActiveV2 = {
+    lastActiveMode: 'apikey:53:8g',
+    slots: {
+      '53:8g': {
+        anchorBalanceUSD: 75,
+        warnThresholdUSD: 25,
+        spentUSD: 12.25,
+        cursorDate: '2026-12-14',
+        cursorCostUSD: 12.25,
+        anchorDate: '2026-12-14',
+        anchorAt: 1797200000000,
+        hidden: false
+      }
+    }
+  };
+  const migratedActive = reconcileApiKeyLedgerStore(legacyActiveV2, {
+    apiKeyStatus: akA,
+    turns: [['conv-old:active-pre', '2026-12-14', 5.0]],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-14'
+  }).store;
+  assert.equal(migratedActive.slots['53:8g'].ledgerVersion, 3);
+  assert.equal(migratedActive.slots['53:8g'].carriedSpentUSD, 12.25);
+  assert.equal(migratedActive.slots['53:8g'].spentUSD, 12.25);
+
+  // 8) Regression [P1-1]: IPC public summary (summaryOnly: true, omitted turn maps) preserves spentUSD & billedTurnCount!
+  const { normalizeApiKeyLedgerStore } = require('./meter-core');
+  const adoptedSummary = normalizeApiKeyLedgerStore({
+    lastActiveMode: 'apikey:53:8g',
+    slots: {
+      '53:8g': {
+        ledgerVersion: 3,
+        summaryOnly: true,
+        anchorBalanceUSD: 75,
+        warnThresholdUSD: 25,
+        spentUSD: 14.75,
+        billedTurnCount: 19,
+        hidden: false
+      }
+    }
+  });
+  assert.equal(adoptedSummary.slots['53:8g'].spentUSD, 14.75);
+  assert.equal(adoptedSummary.slots['53:8g'].billedTurnCount, 19);
+  assert.equal(evaluateApiKeyBalance(adoptedSummary.slots['53:8g']).remainingUSD, 60.25);
+
+  // 9) Regression [P2-1]: Incomplete snapshot (snapshotComplete: false) never finalizes baseline or advances settledBeforeDate
+  const incompleteRes = reconcileApiKeyLedgerStore(legacyActiveV2, {
+    apiKeyStatus: akA,
+    turns: [['conv-old:active-pre', '2026-12-14', 5.0]],
+    turnsReady: true,
+    snapshotComplete: false,
+    todayKey: '2026-12-14'
+  });
+  assert.equal(incompleteRes.mutated, false);
+  assert.equal(incompleteRes.store.slots['53:8g'].ledgerVersion, undefined);
+
+  // 10) Regression [P2-7]: Large turn map (> 4000 turns) preserves full billed spend without silent truncation
+  const bigBilled = {};
+  for (let i = 0; i < 4100; i++) bigBilled[`c:t${i}`] = [0.01, '2026-12-14'];
+  const bigNorm = normalizeApiKeyLedgerStore({
+    lastActiveMode: 'apikey:53:8g',
+    slots: {
+      '53:8g': {
+        ledgerVersion: 3,
+        anchorBalanceUSD: 100,
+        carriedSpentUSD: 0,
+        settledSpentUSD: 0,
+        billedTurns: bigBilled,
+        baselineTurnKeys: {}
+      }
+    }
+  });
+  assert.equal(Object.keys(bigNorm.slots['53:8g'].billedTurns).length, 4100);
+  assert.equal(bigNorm.slots['53:8g'].spentUSD, 41);
+
+  // 11) Regression: live charge arriving while pendingBaseline === true is billed immediately AND preserved (never excluded!) when complete snapshot lands
+  let pend = anchorApiKeyLedgerSlot(null, {
+    slotId: '53:8g',
+    anchorBalanceUSD: 75,
+    warnThresholdUSD: 15,
+    turns: [],
+    turnsReady: false,
+    isActiveSlot: true,
+    todayKey: '2026-12-14'
+  }).store;
+  assert.equal(pend.slots['53:8g'].pendingBaseline, true);
+  pend = reconcileApiKeyLedgerStore(pend, {
+    apiKeyStatus: akA,
+    liveTurns: [['conv-live:post-1', '2026-12-14', 4.0]],
+    turnsReady: false,
+    snapshotComplete: false,
+    todayKey: '2026-12-14'
+  }).store;
+  assert.equal(pend.slots['53:8g'].spentUSD, 4.0);
+  pend = reconcileApiKeyLedgerStore(pend, {
+    apiKeyStatus: akA,
+    turns: [
+      ['conv-pre:old-1', '2026-12-14', 9.0],
+      ['conv-live:post-1', '2026-12-14', 4.0]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-14'
+  }).store;
+  assert.equal(pend.slots['53:8g'].pendingBaseline, false);
+  assert.equal(pend.slots['53:8g'].spentUSD, 4.0, 'Post-anchor live turn must stay billed after baseline finalizes');
+  assert.equal(Object.prototype.hasOwnProperty.call(pend.slots['53:8g'].baselineTurnKeys, 'conv-pre:old-1'), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(pend.slots['53:8g'].baselineTurnKeys, 'conv-live:post-1'), false);
+
+  // 12) Regression: legacy token-count fallback RID in attrCache canonicalizes identically to rescanned stable RID
+  const convUuid = '11111111-2222-4333-8444-555555555555';
+  const legacyAttrTurn = extractRecentGeminiTurnsFromAttrCache({
+    cascadeModelConfigs: [],
+    conversations: {
+      [convUuid]: { items: [[`${convUuid}:3:10,11:100000:10000`, 'gemini-4-neon', '2026-12-14', 100000, 0, 10000]] }
+    }
+  }, 7, '2026-12-14');
+  const rescannedAttrTurn = extractRecentGeminiTurnsFromAttrCache({
+    cascadeModelConfigs: [],
+    conversations: {
+      [convUuid]: { items: [['idx:3:10,11', 'gemini-4-neon', '2026-12-14', 120000, 0, 12000]] }
+    }
+  }, 7, '2026-12-14');
+  assert.equal(legacyAttrTurn.turns[0][0], rescannedAttrTurn.turns[0][0]);
+});
+
+test('v3.4.0: apikey-vault encrypts via OS adapter without plaintext leakage, rejects unavailable encryption, matches 2/4-char host suffixes, and setGeminiApiKeyAsync works over loopback HTTP', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const http = require('node:http');
+  const { createApiKeyVault, doesVaultItemMatchHostStatus } = require('./apikey-vault');
+  const { setGeminiApiKeyAsync } = require('./meter-collector');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agcm-vault-'));
+  try {
+    // 1) Refuses plaintext storage when OS encryption is unavailable
+    const noEncVault = createApiKeyVault({
+      stateDir: tmpDir,
+      cryptoAdapter: { isAvailable: () => false, encryptString: () => Buffer.from(''), decryptString: () => '' }
+    });
+    const denied = noEncVault.saveKey({ apiKey: 'AIzaSyFakeKeyValue123456789012345678901', label: 'Test' });
+    assert.equal(denied.ok, false);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'state', 'apikey-vault.json')), false);
+
+    // 2) Reversible mock DPAPI adapter: XOR 0x5A so ciphertext never matches plaintext on disk
+    const xorBuf = buf => Buffer.from(buf.map(b => b ^ 0x5a));
+    const vault = createApiKeyVault({
+      stateDir: tmpDir,
+      cryptoAdapter: {
+        isAvailable: () => true,
+        encryptString: s => xorBuf(Buffer.from(String(s), 'utf8')),
+        decryptString: b => xorBuf(Buffer.from(b)).toString('utf8')
+      }
+    });
+
+    // Supports both 53-char key (like 53:8g) and 39-char AIza key; rejects whitespace/short keys
+    assert.equal(vault.saveKey({ apiKey: 'short' }).ok, false);
+    assert.equal(vault.saveKey({ apiKey: 'AIzaSyBad Key With Spaces 123456789' }).ok, false);
+
+    const key53 = 'AQ.' + 'Ab8RN6'.repeat(8) + 'k98g'; // length 55 -> adjust to 53
+    const exactKey53 = key53.slice(0, 51) + '8g';
+    assert.equal(exactKey53.length, 53);
+    const saved = vault.saveKey({ apiKey: exactKey53, label: 'GDP 赠金主 Key' });
+    assert.equal(saved.ok, true);
+    assert.equal(saved.item.keyLength, 53);
+    assert.equal(saved.item.label, 'GDP 赠金主 Key');
+    assert.equal(saved.item.cipherBase64, undefined, 'Public vault item must never leak cipherBase64');
+
+    // Disk file must NEVER contain plaintext key
+    const diskText = fs.readFileSync(path.join(tmpDir, 'state', 'apikey-vault.json'), 'utf8');
+    assert.equal(diskText.includes(exactKey53), false);
+
+    // Matches host status with 2-char suffix ('8g') and rejects wrong length/suffix
+    assert.equal(doesVaultItemMatchHostStatus(saved.item, { hasSavedKey: true, savedKeyLength: 53, savedKeySuffix: '8g' }), true);
+    assert.equal(doesVaultItemMatchHostStatus(saved.item, { hasSavedKey: true, savedKeyLength: 39, savedKeySuffix: '8g' }), false);
+    assert.equal(doesVaultItemMatchHostStatus(saved.item, { hasSavedKey: true, savedKeyLength: 53, savedKeySuffix: 'zz' }), false);
+
+    // Deduplicates same key on re-save & decrypts cleanly for main process
+    const resaved = vault.saveKey({ apiKey: exactKey53, label: 'GDP 主 Key' });
+    assert.equal(resaved.ok, true);
+    assert.equal(resaved.items.length, 1);
+    assert.equal(resaved.item.label, 'GDP 主 Key');
+    const dec = vault.decryptKeyForMainProcess(saved.item.id);
+    assert.equal(dec.ok, true);
+    assert.equal(dec.key, exactKey53);
+
+    // 3) Live loopback HTTP test for setGeminiApiKeyAsync (set key, switch back to subscription, and secret redaction on error)
+    let storedKey = '';
+    const srv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        if (req.url === '/exa.language_server_pb.LanguageServerService/SetGeminiApiKey') {
+          const parsed = JSON.parse(body || '{}');
+          if (parsed.apiKey === 'BAD_ECHO_KEY_1234567890') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'Invalid key: BAD_ECHO_KEY_1234567890' }));
+            return;
+          }
+          storedKey = parsed.apiKey || '';
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetGeminiApiKeyStatus') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            active: false,
+            hasSavedKey: Boolean(storedKey),
+            supported: true,
+            savedKeyLength: storedKey.length,
+            savedKeySuffix: storedKey ? storedKey.slice(-2) : '',
+            restartMessage: storedKey ? 'Restart Antigravity to use your API key.' : 'Restart Antigravity to switch back.'
+          }));
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ userStatus: { userTier: { id: 'ultra', name: 'Ultra' }, cascadeModelConfigData: { clientModelConfigs: [] } } }));
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ groups: [] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      const setOut = await setGeminiApiKeyAsync(origin, exactKey53, { csrfToken: 'tok-v340' });
+      assert.equal(setOut.payload.apiKeyStatus.hasSavedKey, true);
+      assert.equal(setOut.payload.apiKeyStatus.savedKeyLength, 53);
+      assert.equal(setOut.payload.apiKeyStatus.savedKeySuffix, '8g');
+      assert.match(setOut.payload.apiKeyStatus.restartMessage, /Restart/);
+
+      const clearOut = await setGeminiApiKeyAsync(origin, '', { csrfToken: 'tok-v340' });
+      assert.equal(clearOut.payload.apiKeyStatus.hasSavedKey, false);
+      assert.match(clearOut.payload.apiKeyStatus.restartMessage, /Restart/);
+
+      await assert.rejects(
+        () => setGeminiApiKeyAsync(origin, 'BAD_ECHO_KEY_1234567890', { csrfToken: 'tok-v340' }),
+        err => !String(err.message).includes('BAD_ECHO_KEY_1234567890')
+      );
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+    }
+
+    assert.equal(vault.removeKey(saved.item.id).ok, true);
+    assert.equal(vault.listPublicItems().items.length, 0);
+
+    // 4) Regression [P2-3]: Duplicate 2-char suffix keys stay ambiguous unless selectedVaultId disambiguates
+    const { resolveUniqueMatchedVaultItem } = require('./apikey-vault');
+    const dupA = 'AQ.' + 'A'.repeat(46) + 'aa8g';
+    const dupB = 'AQ.' + 'B'.repeat(46) + 'bb8g';
+    const sA = vault.saveKey({ apiKey: dupA, label: 'Key A' });
+    const sB = vault.saveKey({ apiKey: dupB, label: 'Key B' });
+    assert.equal(sA.ok, true);
+    assert.equal(sB.ok, true);
+    const dupStatus = { hasSavedKey: true, savedKeyLength: 53, savedKeySuffix: '8g' };
+    const amb = resolveUniqueMatchedVaultItem(vault.listPublicItems().items, dupStatus, '');
+    assert.equal(amb.ambiguous, true);
+    assert.equal(amb.item, null);
+    const disamb = resolveUniqueMatchedVaultItem(vault.listPublicItems().items, dupStatus, sB.item.id);
+    assert.equal(disamb.ambiguous, false);
+    assert.equal(disamb.item?.id, sB.item.id);
+
+    // 5) Regression [P2-8]: Corrupt vault file blocks writes instead of silently overwriting recoverable data
+    const vaultPath = path.join(tmpDir, 'state', 'apikey-vault.json');
+    fs.writeFileSync(vaultPath, '{corrupted json', 'utf8');
+    const listedCorrupt = vault.listPublicItems();
+    assert.ok(listedCorrupt.readError);
+    const blockedSave = vault.saveKey({ apiKey: exactKey53, label: 'Should Fail' });
+    assert.equal(blockedSave.ok, false);
+    assert.equal(fs.readFileSync(vaultPath, 'utf8'), '{corrupted json', 'Corrupt vault file must never be overwritten');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

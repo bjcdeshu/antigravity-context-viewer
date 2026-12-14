@@ -19,8 +19,20 @@ const {
   collectJsonAsync,
   collectTokenHistoryJsonAsync,
   collectQuotaStatusJsonAsync,
+  setGeminiApiKeyAsync,
+  extractGeminiTurnsFromLiveRows,
   pollGeneratorMetadataJsonAsync
 } = require('./meter-collector');
+const {
+  resolveApiKeySlotId,
+  normalizeApiKeyLedgerStore,
+  anchorApiKeyLedgerSlot,
+  reconcileApiKeyLedgerStore
+} = require('./meter-core');
+const {
+  createApiKeyVault,
+  resolveUniqueMatchedVaultItem
+} = require('./apikey-vault');
 const {
   isRemoteWebContents,
   isHostAuxOrRemoteWindow,
@@ -76,7 +88,7 @@ exports.ensureProxyEnvironment = ensureProxyEnvironment;
 
 let cachedMeterSource = '';
 let cachedMeterMtimeKey = '';
-let cachedMeterVersion = '3.3.3';
+let cachedMeterVersion = '3.4.0';
 function getMeterSource(forceReload = false) {
   try {
     const corePath = path.join(activeRuntimeRoot, 'meter-core.js');
@@ -102,48 +114,294 @@ function getApiKeyLedgersFilePath() {
 function readPersistedApiKeyLedgers() {
   try {
     const fp = getApiKeyLedgersFilePath();
-    if (!fs.existsSync(fp)) return { lastActiveMode: '', slots: {} };
+    if (!fs.existsSync(fp)) return normalizeApiKeyLedgerStore(null);
     const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
-    if (!parsed || typeof parsed !== 'object') return { lastActiveMode: '', slots: {} };
-    const slots = (parsed.slots && typeof parsed.slots === 'object') ? parsed.slots : {};
-    const lastActiveMode = typeof parsed.lastActiveMode === 'string' ? parsed.lastActiveMode : '';
-    return { lastActiveMode, slots };
+    return normalizeApiKeyLedgerStore(parsed);
   } catch {
-    return { lastActiveMode: '', slots: {} };
+    return normalizeApiKeyLedgerStore(null);
   }
 }
 
 function writePersistedApiKeyLedgers(nextStore) {
-  const safeStore = {
-    lastActiveMode: typeof nextStore?.lastActiveMode === 'string' ? nextStore.lastActiveMode.slice(0, 64) : '',
-    slots: {}
-  };
-  if (nextStore?.slots && typeof nextStore.slots === 'object') {
-    const entries = Object.entries(nextStore.slots).slice(0, 32);
-    for (const [k, v] of entries) {
-      if (!k || typeof v !== 'object' || !v) continue;
-      const safeKey = String(k).slice(0, 48);
-      safeStore.slots[safeKey] = {
-        ...(v.anchorBalanceUSD != null && Number.isFinite(Number(v.anchorBalanceUSD)) ? { anchorBalanceUSD: Number(v.anchorBalanceUSD) } : {}),
-        ...(v.warnThresholdUSD != null && Number.isFinite(Number(v.warnThresholdUSD)) ? { warnThresholdUSD: Math.max(0, Number(v.warnThresholdUSD)) } : {}),
-        ...(typeof v.spentUSD === 'number' && Number.isFinite(v.spentUSD) ? { spentUSD: Math.max(0, v.spentUSD) } : {}),
-        ...(typeof v.cursorDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.cursorDate) ? { cursorDate: v.cursorDate } : {}),
-        ...(typeof v.cursorCostUSD === 'number' && Number.isFinite(v.cursorCostUSD) ? { cursorCostUSD: Math.max(0, v.cursorCostUSD) } : {}),
-        ...(v.pendingBaseline === true ? { pendingBaseline: true } : {}),
-        ...(typeof v.anchorDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.anchorDate) ? { anchorDate: v.anchorDate } : {}),
-        ...(typeof v.anchorAt === 'number' && Number.isFinite(v.anchorAt) ? { anchorAt: v.anchorAt } : {}),
-        hidden: Boolean(v.hidden)
-      };
-    }
-  }
+  const safeStore = normalizeApiKeyLedgerStore(nextStore);
   try {
     const fp = getApiKeyLedgersFilePath();
     fs.mkdirSync(path.dirname(fp), { recursive: true });
-    const tmp = `${fp}.tmp-${process.pid}`;
+    const tmp = `${fp}.tmp-${process.pid}-${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(safeStore, null, 2), 'utf8');
     fs.renameSync(tmp, fp);
   } catch {}
   return safeStore;
+}
+
+function toPublicApiKeyLedgers(store) {
+  const norm = normalizeApiKeyLedgerStore(store);
+  const publicSlots = {};
+  for (const [k, v] of Object.entries(norm.slots || {})) {
+    if (!v || typeof v !== 'object') continue;
+    publicSlots[k] = {
+      ...(v.ledgerVersion ? { ledgerVersion: v.ledgerVersion, summaryOnly: true } : {}),
+      ...(v.anchorBalanceUSD != null ? { anchorBalanceUSD: v.anchorBalanceUSD } : {}),
+      ...(v.warnThresholdUSD != null ? { warnThresholdUSD: v.warnThresholdUSD } : {}),
+      ...(typeof v.spentUSD === 'number' ? { spentUSD: v.spentUSD } : {}),
+      ...(typeof v.billedTurnCount === 'number' ? { billedTurnCount: v.billedTurnCount } : {}),
+      ...(v.pendingBaseline === true ? { pendingBaseline: true } : {}),
+      ...(v.anchorDate ? { anchorDate: v.anchorDate } : {}),
+      ...(v.anchorAt ? { anchorAt: v.anchorAt } : {}),
+      hidden: Boolean(v.hidden)
+    };
+  }
+  return {
+    lastActiveMode: norm.lastActiveMode || '',
+    slots: publicSlots
+  };
+}
+
+const apiKeyVault = createApiKeyVault({ getStateDir: getEffectiveStateDir });
+let lastKnownApiKeyStatus = null;
+// Immutable for the running language_server process lifetime: tracks which key (if any) actually bills requests right now,
+// even after SetGeminiApiKey queues a different key or subscription pending restart.
+let runningApiKeyIdentity = null;
+let lastRecentGeminiTurns = null;
+let lastRecentGeminiTurnsComplete = false;
+let lastCascadeModelConfigs = [];
+let ledgerReconcileChain = Promise.resolve();
+
+function parseSlotIdToStatusFields(slotId) {
+  const s = String(slotId || '');
+  const m = s.match(/^(\d+):([a-zA-Z0-9_-]+)$/);
+  if (m) return { savedKeyLength: Number(m[1]) || 0, savedKeySuffix: m[2] };
+  const m2 = s.match(/^suffix:([a-zA-Z0-9_-]+)$/);
+  if (m2) return { savedKeyLength: 0, savedKeySuffix: m2[1] };
+  return { savedKeyLength: 0, savedKeySuffix: '' };
+}
+
+function observeRunningApiKeyStatus(akStatus, persistedStore = null) {
+  if (!akStatus || typeof akStatus !== 'object' || akStatus.statusUnknown) return;
+  lastKnownApiKeyStatus = akStatus;
+  const hasPendingRestart = Boolean(akStatus.restartMessage);
+  if (!runningApiKeyIdentity) {
+    if (!akStatus.active) {
+      runningApiKeyIdentity = {
+        active: false,
+        slotId: '',
+        savedKeyLength: 0,
+        savedKeySuffix: '',
+        displayMask: ''
+      };
+    } else if (!hasPendingRestart) {
+      const slot = resolveApiKeySlotId(akStatus);
+      runningApiKeyIdentity = {
+        active: true,
+        slotId: slot.slotId,
+        savedKeyLength: Math.max(0, Number(akStatus.savedKeyLength) || 0),
+        savedKeySuffix: String(akStatus.savedKeySuffix || ''),
+        displayMask: slot.displayMask
+      };
+    } else {
+      // Process already had a pending switch before our first poll: recover running slot from persisted lastActiveMode if known.
+      const store = persistedStore || readPersistedApiKeyLedgers();
+      const prevMode = String(store?.lastActiveMode || '');
+      if (prevMode.startsWith('apikey:')) {
+        const prevSlotId = prevMode.slice('apikey:'.length);
+        const parsed = parseSlotIdToStatusFields(prevSlotId);
+        runningApiKeyIdentity = {
+          active: true,
+          slotId: prevSlotId,
+          savedKeyLength: parsed.savedKeyLength,
+          savedKeySuffix: parsed.savedKeySuffix,
+          displayMask: parsed.savedKeySuffix ? `•••${parsed.savedKeySuffix}` : '当前 Key'
+        };
+      }
+    }
+  } else if (!hasPendingRestart && runningApiKeyIdentity.active && akStatus.active && akStatus.hasSavedKey) {
+    // Re-sync if restart cleared (e.g. user reverted back to original key without restarting)
+    const slot = resolveApiKeySlotId(akStatus);
+    runningApiKeyIdentity = {
+      active: true,
+      slotId: slot.slotId,
+      savedKeyLength: Math.max(0, Number(akStatus.savedKeyLength) || 0),
+      savedKeySuffix: String(akStatus.savedKeySuffix || ''),
+      displayMask: slot.displayMask
+    };
+  }
+}
+
+function getEffectiveRunningApiKeyStatus(fallbackStatus = null) {
+  const base = fallbackStatus || lastKnownApiKeyStatus;
+  if (!base || base.statusUnknown) return base;
+  if (runningApiKeyIdentity) {
+    return {
+      ...base,
+      active: Boolean(runningApiKeyIdentity.active),
+      savedKeyLength: runningApiKeyIdentity.savedKeyLength,
+      savedKeySuffix: runningApiKeyIdentity.savedKeySuffix
+    };
+  }
+  // If a switch is pending and we never saw the original running key identity, avoid charging the queued target or 'default'.
+  if (base.active && base.restartMessage) {
+    return { ...base, statusUnknown: true };
+  }
+  return base;
+}
+
+function getPublicRunningSlot() {
+  if (runningApiKeyIdentity) {
+    return {
+      active: Boolean(runningApiKeyIdentity.active),
+      slotId: runningApiKeyIdentity.slotId || '',
+      savedKeyLength: runningApiKeyIdentity.savedKeyLength || 0,
+      savedKeySuffix: runningApiKeyIdentity.savedKeySuffix || '',
+      displayMask: runningApiKeyIdentity.displayMask || ''
+    };
+  }
+  if (lastKnownApiKeyStatus && !lastKnownApiKeyStatus.statusUnknown && !lastKnownApiKeyStatus.restartMessage) {
+    const slot = lastKnownApiKeyStatus.active ? resolveApiKeySlotId(lastKnownApiKeyStatus) : { slotId: '', displayMask: '' };
+    return {
+      active: Boolean(lastKnownApiKeyStatus.active),
+      slotId: slot.slotId || '',
+      savedKeyLength: lastKnownApiKeyStatus.active ? (Number(lastKnownApiKeyStatus.savedKeyLength) || 0) : 0,
+      savedKeySuffix: lastKnownApiKeyStatus.active ? String(lastKnownApiKeyStatus.savedKeySuffix || '') : '',
+      displayMask: slot.displayMask || ''
+    };
+  }
+  return null;
+}
+
+function runLedgerExclusive(fn) {
+  const next = ledgerReconcileChain.then(fn, fn);
+  ledgerReconcileChain = next.catch(() => {});
+  return next;
+}
+
+function hasConflictingVaultSuffixForSlot(vaultId, hostSlotId) {
+  if (!hostSlotId) return false;
+  const m = String(hostSlotId).match(/^(\d+):([a-zA-Z0-9_-]+)$/);
+  if (!m) return false;
+  const targetLen = Number(m[1]);
+  const targetSuffix = m[2];
+  try {
+    const listed = apiKeyVault.listPublicItems();
+    const matches = (listed.items || []).filter(it =>
+      it &&
+      it.id !== vaultId &&
+      ((it.hostSlotId && it.hostSlotId === hostSlotId) ||
+        (it.keyLength === targetLen && it.tail4 && (it.tail4.endsWith(targetSuffix) || targetSuffix.endsWith(it.tail4))))
+    );
+    return matches.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function syncVaultHostSlotBinding(apiKeyStatus, preferredVaultId = '') {
+  if (!apiKeyStatus || !apiKeyStatus.hasSavedKey) return { matchedVaultId: '', hostSlotId: '', ambiguous: false };
+  const slot = resolveApiKeySlotId(apiKeyStatus);
+  if (!slot || !slot.slotId || slot.slotId === 'default') return { matchedVaultId: '', hostSlotId: '', ambiguous: false };
+  try {
+    if (preferredVaultId) {
+      const hasConflict = hasConflictingVaultSuffixForSlot(preferredVaultId, slot.slotId);
+      // Still mark selectedVaultId + lastUsedAt, but only write hostSlotId when unambiguous so colliding keys stay isolated.
+      apiKeyVault.bindHostSlot(preferredVaultId, hasConflict ? '' : slot.slotId, true);
+      return { matchedVaultId: preferredVaultId, hostSlotId: hasConflict ? '' : slot.slotId, ambiguous: hasConflict };
+    }
+    const listed = apiKeyVault.listPublicItems();
+    const match = resolveUniqueMatchedVaultItem(listed.items || [], apiKeyStatus, listed.selectedVaultId || '');
+    if (match.item && !match.ambiguous) {
+      const hasConflict = hasConflictingVaultSuffixForSlot(match.item.id, slot.slotId);
+      if (!hasConflict && match.item.hostSlotId !== slot.slotId) {
+        apiKeyVault.bindHostSlot(match.item.id, slot.slotId, false);
+      }
+      return { matchedVaultId: match.item.id, hostSlotId: hasConflict ? '' : slot.slotId, ambiguous: hasConflict };
+    }
+    return { matchedVaultId: '', hostSlotId: '', ambiguous: Boolean(match.ambiguous) };
+  } catch {}
+  return { matchedVaultId: '', hostSlotId: '', ambiguous: false };
+}
+
+async function migratePendingVaultLedgerSlot(vaultId, hostSlotId, akStatus = null) {
+  if (!vaultId || !hostSlotId || vaultId === hostSlotId || hostSlotId === 'default') return;
+  // Never overwrite the currently running key's ledger before a pending switch takes effect, or when another vault key collides on hostSlotId.
+  if (akStatus && akStatus.restartMessage) return;
+  if (hasConflictingVaultSuffixForSlot(vaultId, hostSlotId)) return;
+  await runLedgerExclusive(() => {
+    const store = readPersistedApiKeyLedgers();
+    const pending = store.slots[vaultId];
+    if (!pending) return;
+    const existing = store.slots[hostSlotId];
+    const shouldAdopt = !existing ||
+      existing.anchorBalanceUSD == null ||
+      (pending.anchorAt && pending.anchorAt > (existing.anchorAt || 0));
+    if (shouldAdopt) {
+      store.slots[hostSlotId] = { ...pending };
+    }
+    delete store.slots[vaultId];
+    writePersistedApiKeyLedgers(store);
+  });
+}
+
+function doesRunningSlotNeedFreshBaseline(runningStatus) {
+  if (!runningStatus || runningStatus.statusUnknown || !runningStatus.active) return false;
+  const store = readPersistedApiKeyLedgers();
+  const slot = resolveApiKeySlotId(runningStatus);
+  const modeTag = `apikey:${slot.slotId}`;
+  const entry = store.slots[slot.slotId];
+  if (!entry || entry.anchorBalanceUSD == null) return false;
+  const isV3 = Number(entry.ledgerVersion) >= 3 && entry.summaryOnly !== true;
+  const isModeSwitch = Boolean(store.lastActiveMode && store.lastActiveMode !== modeTag);
+  return !isV3 || isModeSwitch || Boolean(entry.pendingBaseline);
+}
+
+async function reconcileLedgersInMain(options = {}) {
+  return runLedgerExclusive(() => {
+    const current = readPersistedApiKeyLedgers();
+    const runningStatus = getEffectiveRunningApiKeyStatus(options.apiKeyStatus);
+    const turnsReady = Boolean(options.turnsReady);
+    const snapshotComplete = options.snapshotComplete !== undefined
+      ? Boolean(options.snapshotComplete)
+      : (turnsReady && lastRecentGeminiTurnsComplete);
+    const res = reconcileApiKeyLedgerStore(current, {
+      apiKeyStatus: runningStatus,
+      turns: turnsReady ? (options.turns || lastRecentGeminiTurns || []) : [],
+      turnsReady,
+      snapshotComplete,
+      liveTurns: Array.isArray(options.liveTurns) ? options.liveTurns : []
+    });
+    if (res.mutated) {
+      writePersistedApiKeyLedgers(res.store);
+    }
+    return toPublicApiKeyLedgers(res.store);
+  });
+}
+
+async function ensureRecentTurnsSnapshotForOrigin(origin, sender, force = false) {
+  if (!force && Array.isArray(lastRecentGeminiTurns) && lastRecentGeminiTurnsComplete) {
+    return { turns: lastRecentGeminiTurns, complete: true };
+  }
+  try {
+    const out = await callWithAuthRetry(origin, sender, csrfToken =>
+      collectTokenHistoryJsonAsync({ origin, force: force === true || !lastRecentGeminiTurnsComplete, csrfToken })
+    );
+    if (Array.isArray(out.recentGeminiTurns)) {
+      lastRecentGeminiTurns = out.recentGeminiTurns;
+      lastRecentGeminiTurnsComplete = !out.attrIncomplete;
+    } else {
+      lastRecentGeminiTurnsComplete = false;
+    }
+    if (Array.isArray(out.cascadeModelConfigs) && out.cascadeModelConfigs.length > 0) {
+      lastCascadeModelConfigs = out.cascadeModelConfigs;
+    }
+    return {
+      turns: Array.isArray(lastRecentGeminiTurns) ? lastRecentGeminiTurns : null,
+      complete: Boolean(Array.isArray(lastRecentGeminiTurns) && lastRecentGeminiTurnsComplete)
+    };
+  } catch {
+    if (force) lastRecentGeminiTurnsComplete = false;
+    return {
+      turns: Array.isArray(lastRecentGeminiTurns) ? lastRecentGeminiTurns : null,
+      complete: false
+    };
+  }
 }
 
 let lastRuntimeStampKey = '';
@@ -353,7 +611,23 @@ function registerIpcOnce() {
       const out = await callWithAuthRetry(url.origin, event.sender, csrfToken =>
         collectTokenHistoryJsonAsync({ origin: url.origin, force: force === true, csrfToken })
       );
-      return { ok: true, json: out.json, stats: out.stats };
+      if (Array.isArray(out.recentGeminiTurns)) {
+        lastRecentGeminiTurns = out.recentGeminiTurns;
+        lastRecentGeminiTurnsComplete = !out.attrIncomplete;
+      }
+      if (Array.isArray(out.cascadeModelConfigs) && out.cascadeModelConfigs.length > 0) {
+        lastCascadeModelConfigs = out.cascadeModelConfigs;
+      }
+      let ledgerStore = null;
+      if (lastKnownApiKeyStatus) {
+        ledgerStore = await reconcileLedgersInMain({
+          apiKeyStatus: lastKnownApiKeyStatus,
+          turns: lastRecentGeminiTurns || [],
+          turnsReady: Array.isArray(lastRecentGeminiTurns),
+          snapshotComplete: lastRecentGeminiTurnsComplete
+        });
+      }
+      return { ok: true, json: out.json, stats: out.stats, ...(ledgerStore ? { ledgerStore } : {}) };
     } catch (e) {
       return { ok: false, error: e.message };
     }
@@ -380,19 +654,257 @@ function registerIpcOnce() {
       const out = await callWithAuthRetry(url.origin, event.sender, csrfToken =>
         collectQuotaStatusJsonAsync(url.origin, { force: force === true, csrfToken })
       );
-      return { ok: true, json: out.json, ledgerStore: readPersistedApiKeyLedgers() };
+      const akStatus = out.payload?.apiKeyStatus || null;
+      if (akStatus && !akStatus.statusUnknown) {
+        observeRunningApiKeyStatus(akStatus);
+        const bound = syncVaultHostSlotBinding(akStatus);
+        if (bound.matchedVaultId && bound.hostSlotId && !akStatus.restartMessage) {
+          await migratePendingVaultLedgerSlot(bound.matchedVaultId, bound.hostSlotId, akStatus);
+        }
+      }
+      if (Array.isArray(out.payload?.cascadeModelConfigs) && out.payload.cascadeModelConfigs.length > 0) {
+        lastCascadeModelConfigs = out.payload.cascadeModelConfigs;
+      }
+      const runningStatus = getEffectiveRunningApiKeyStatus(akStatus);
+      const needsBaseline = doesRunningSlotNeedFreshBaseline(runningStatus);
+      let snapComplete = Boolean(Array.isArray(lastRecentGeminiTurns) && lastRecentGeminiTurnsComplete);
+      let snapTurns = Array.isArray(lastRecentGeminiTurns) ? lastRecentGeminiTurns : [];
+      if (runningStatus?.active && (needsBaseline || !Array.isArray(lastRecentGeminiTurns))) {
+        const snap = await ensureRecentTurnsSnapshotForOrigin(url.origin, event.sender, needsBaseline);
+        snapComplete = Boolean(snap.complete && Array.isArray(snap.turns));
+        snapTurns = Array.isArray(snap.turns) ? snap.turns : [];
+      }
+      const ledgerStore = await reconcileLedgersInMain({
+        apiKeyStatus: akStatus,
+        turns: snapTurns,
+        turnsReady: Array.isArray(lastRecentGeminiTurns),
+        snapshotComplete: snapComplete
+      });
+      return {
+        ok: true,
+        json: out.json,
+        ledgerStore,
+        runningSlot: getPublicRunningSlot(),
+        vault: apiKeyVault.listPublicItems()
+      };
     } catch (e) {
-      return { ok: false, error: e.message, ledgerStore: readPersistedApiKeyLedgers() };
+      return {
+        ok: false,
+        error: e.message,
+        ledgerStore: toPublicApiKeyLedgers(readPersistedApiKeyLedgers()),
+        runningSlot: getPublicRunningSlot(),
+        vault: apiKeyVault.listPublicItems()
+      };
     }
   });
 
-  ipcMain.handle('context-meter:apikey-ledger', async (event, action, nextStore) => {
+  ipcMain.handle('context-meter:apikey-ledger', async (event, action, payload) => {
     const url = isLocalMainFrameSender(event);
     if (!url) throw new Error('仅允许本机主聊天窗口');
-    if (action === 'set' && nextStore && typeof nextStore === 'object') {
-      return { ok: true, store: writePersistedApiKeyLedgers(nextStore) };
+    const runningStatus = getEffectiveRunningApiKeyStatus();
+    if (action === 'anchor' && payload && typeof payload === 'object') {
+      const runningSlotId = runningStatus?.active && !runningStatus.statusUnknown
+        ? resolveApiKeySlotId(runningStatus).slotId
+        : '';
+      const slotId = String(payload.slotId || runningSlotId).slice(0, 48);
+      if (!slotId) return { ok: false, error: '未识别当前 API Key 槽位' };
+      const snap = await ensureRecentTurnsSnapshotForOrigin(url.origin, event.sender, true);
+      const isActiveSlot = Boolean(runningSlotId && runningSlotId === slotId);
+      const store = await runLedgerExclusive(() => {
+        const cur = readPersistedApiKeyLedgers();
+        const res = anchorApiKeyLedgerSlot(cur, {
+          slotId,
+          anchorBalanceUSD: payload.anchorBalanceUSD,
+          warnThresholdUSD: payload.warnThresholdUSD,
+          turns: Array.isArray(snap.turns) ? snap.turns : [],
+          turnsReady: Boolean(snap.complete && Array.isArray(snap.turns)),
+          extraBaselineTurnKeys: Array.isArray(payload.extraBaselineTurnKeys) ? payload.extraBaselineTurnKeys : [],
+          isActiveSlot,
+          hidden: false
+        });
+        if (res.mutated) writePersistedApiKeyLedgers(res.store);
+        return toPublicApiKeyLedgers(res.store);
+      });
+      return { ok: true, store };
     }
-    return { ok: true, store: readPersistedApiKeyLedgers() };
+    if (action === 'clear' && payload && typeof payload === 'object') {
+      const slotId = String(payload.slotId || '').slice(0, 48);
+      const store = await runLedgerExclusive(() => {
+        const cur = readPersistedApiKeyLedgers();
+        if (slotId && cur.slots[slotId]) {
+          if (cur.slots[slotId].hidden) {
+            cur.slots[slotId] = { hidden: true };
+          } else {
+            delete cur.slots[slotId];
+          }
+          writePersistedApiKeyLedgers(cur);
+        }
+        return toPublicApiKeyLedgers(cur);
+      });
+      return { ok: true, store };
+    }
+    if (action === 'set-hidden' && payload && typeof payload === 'object') {
+      const slotId = String(payload.slotId || '').slice(0, 48);
+      const store = await runLedgerExclusive(() => {
+        const cur = readPersistedApiKeyLedgers();
+        if (slotId) {
+          cur.slots[slotId] = { ...(cur.slots[slotId] || {}), hidden: Boolean(payload.hidden) };
+          writePersistedApiKeyLedgers(cur);
+        }
+        return toPublicApiKeyLedgers(cur);
+      });
+      return { ok: true, store };
+    }
+    if (action === 'report-live-turns' && payload && typeof payload === 'object') {
+      if (!runningStatus?.active || runningStatus.statusUnknown) {
+        return { ok: true, store: toPublicApiKeyLedgers(readPersistedApiKeyLedgers()) };
+      }
+      const liveTurns = extractGeminiTurnsFromLiveRows(
+        String(payload.convId || ''),
+        Array.isArray(payload.rows) ? payload.rows : [],
+        lastCascadeModelConfigs
+      );
+      if (liveTurns.length === 0) {
+        return { ok: true, store: toPublicApiKeyLedgers(readPersistedApiKeyLedgers()) };
+      }
+      const store = await reconcileLedgersInMain({
+        apiKeyStatus: runningStatus,
+        liveTurns,
+        turnsReady: false
+      });
+      return { ok: true, store };
+    }
+    if (action === 'set' && payload && typeof payload === 'object') {
+      const store = await runLedgerExclusive(() => toPublicApiKeyLedgers(writePersistedApiKeyLedgers(payload)));
+      return { ok: true, store };
+    }
+    return { ok: true, store: toPublicApiKeyLedgers(readPersistedApiKeyLedgers()) };
+  });
+
+  ipcMain.handle('context-meter:apikey-vault', async (event, action, payload) => {
+    const url = isLocalMainFrameSender(event);
+    if (!url) throw new Error('仅允许本机主聊天窗口');
+    try {
+      if (action === 'list') {
+        return { ok: true, ...apiKeyVault.listPublicItems(), runningSlot: getPublicRunningSlot() };
+      }
+      if (action === 'add' && payload && typeof payload === 'object') {
+        const saved = apiKeyVault.saveKey({
+          apiKey: payload.apiKey,
+          label: payload.label
+        });
+        if (!saved.ok) return saved;
+        let quotaJson = '';
+        let hostSlotId = saved.item.hostSlotId || '';
+        let pendingSwitchRestart = false;
+        if (payload.activate === true) {
+          const switched = await callWithAuthRetry(url.origin, event.sender, csrfToken =>
+            setGeminiApiKeyAsync(url.origin, payload.apiKey, { csrfToken })
+          );
+          quotaJson = switched.json;
+          const akStatus = switched.payload?.apiKeyStatus || null;
+          if (akStatus && !akStatus.statusUnknown) {
+            observeRunningApiKeyStatus(akStatus);
+            pendingSwitchRestart = Boolean(akStatus.restartMessage);
+            const bound = syncVaultHostSlotBinding(akStatus, saved.item.id);
+            hostSlotId = bound.hostSlotId || '';
+          }
+        }
+        // Keep pre-set balance under vault ID whenever restart is pending or suffix collides so it never overwrites a running key.
+        const targetLedgerSlot = (!pendingSwitchRestart && hostSlotId) ? hostSlotId : saved.item.id;
+        let ledgerStore = toPublicApiKeyLedgers(readPersistedApiKeyLedgers());
+        if (
+          payload.initialBalanceUSD !== undefined &&
+          payload.initialBalanceUSD !== null &&
+          String(payload.initialBalanceUSD).trim() !== '' &&
+          Number.isFinite(Number(payload.initialBalanceUSD))
+        ) {
+          const runningStatus = getEffectiveRunningApiKeyStatus();
+          const runningSlotId = runningStatus?.active && !runningStatus.statusUnknown
+            ? resolveApiKeySlotId(runningStatus).slotId
+            : '';
+          const isActiveSlot = Boolean(runningSlotId && hostSlotId && runningSlotId === hostSlotId && !lastKnownApiKeyStatus?.restartMessage);
+          const snap = isActiveSlot ? await ensureRecentTurnsSnapshotForOrigin(url.origin, event.sender, true) : { turns: [], complete: false };
+          ledgerStore = await runLedgerExclusive(() => {
+            const cur = readPersistedApiKeyLedgers();
+            const res = anchorApiKeyLedgerSlot(cur, {
+              slotId: targetLedgerSlot,
+              anchorBalanceUSD: Number(payload.initialBalanceUSD),
+              warnThresholdUSD: payload.warnThresholdUSD,
+              turns: Array.isArray(snap.turns) ? snap.turns : [],
+              turnsReady: Boolean(isActiveSlot && snap.complete && Array.isArray(snap.turns)),
+              isActiveSlot,
+              hidden: false
+            });
+            if (res.mutated) writePersistedApiKeyLedgers(res.store);
+            return toPublicApiKeyLedgers(res.store);
+          });
+        }
+        return {
+          ok: true,
+          item: saved.item,
+          ...apiKeyVault.listPublicItems(),
+          runningSlot: getPublicRunningSlot(),
+          ...(quotaJson ? { quotaJson } : {}),
+          ledgerStore
+        };
+      }
+      if (action === 'rename' && payload && typeof payload === 'object') {
+        return apiKeyVault.renameKey(String(payload.id || ''), payload.label);
+      }
+      if (action === 'remove' && payload && typeof payload === 'object') {
+        return apiKeyVault.removeKey(String(payload.id || ''));
+      }
+      if (action === 'activate' && payload && typeof payload === 'object') {
+        const id = String(payload.id || '');
+        const dec = apiKeyVault.decryptKeyForMainProcess(id);
+        if (!dec.ok) return { ok: false, error: dec.error };
+        const switched = await callWithAuthRetry(url.origin, event.sender, csrfToken =>
+          setGeminiApiKeyAsync(url.origin, dec.key, { csrfToken })
+        );
+        const akStatus = switched.payload?.apiKeyStatus || null;
+        let hostSlotId = '';
+        if (akStatus && !akStatus.statusUnknown) {
+          observeRunningApiKeyStatus(akStatus);
+          const bound = syncVaultHostSlotBinding(akStatus, id);
+          hostSlotId = bound.hostSlotId;
+        }
+        if (hostSlotId && !akStatus?.restartMessage) {
+          await migratePendingVaultLedgerSlot(id, hostSlotId, akStatus);
+        }
+        // Keep billing the currently running key (not the newly queued key) until restart completes.
+        const ledgerStore = toPublicApiKeyLedgers(readPersistedApiKeyLedgers());
+        return {
+          ok: true,
+          ...apiKeyVault.listPublicItems(),
+          runningSlot: getPublicRunningSlot(),
+          quotaJson: switched.json,
+          ledgerStore
+        };
+      }
+      if (action === 'switch-subscription') {
+        const switched = await callWithAuthRetry(url.origin, event.sender, csrfToken =>
+          setGeminiApiKeyAsync(url.origin, '', { csrfToken })
+        );
+        apiKeyVault.setSelectedVaultId('');
+        const akStatus = switched.payload?.apiKeyStatus || null;
+        if (akStatus && !akStatus.statusUnknown) {
+          observeRunningApiKeyStatus(akStatus);
+        }
+        // Keep billing the currently running key (if active) until Antigravity actually restarts into subscription mode.
+        const ledgerStore = toPublicApiKeyLedgers(readPersistedApiKeyLedgers());
+        return {
+          ok: true,
+          ...apiKeyVault.listPublicItems(),
+          runningSlot: getPublicRunningSlot(),
+          quotaJson: switched.json,
+          ledgerStore
+        };
+      }
+      return { ok: false, error: '不支持的 Key 保险箱操作' };
+    } catch (e) {
+      return { ok: false, error: e?.message || '操作失败' };
+    }
   });
 
   ipcMain.handle('context-meter:sync-overlay', async (event, options) => {

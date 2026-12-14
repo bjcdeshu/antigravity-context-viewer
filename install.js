@@ -22,6 +22,7 @@ const RUNTIME_FILES = [
   'meter-preload.js',
   'host-adapter.js',
   'auth-provider.js',
+  'apikey-vault.js',
   'asar-patch.js',
   'heal.js',
   'attachment_scan.py'

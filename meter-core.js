@@ -553,6 +553,388 @@
     };
   }
 
+  function isGeminiApiKeyModel(modelOrKey, cascadeModelConfigs) {
+    const fam = normalizeModelFamily(modelOrKey, cascadeModelConfigs);
+    if (!fam) return false;
+    return fam.startsWith('gemini-');
+  }
+
+  const LEDGER_SCHEMA_VERSION = 3;
+
+  function shiftLocalYmd(ymd, deltaDays) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(ymd || ''))) return '';
+    const [y, m, d] = String(ymd).split('-').map(Number);
+    const dt = new Date(y, m - 1, d + (Number(deltaDays) || 0));
+    if (Number.isNaN(dt.getTime())) return '';
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  }
+
+  function sumBilledTurnsMap(billedTurns) {
+    if (!billedTurns || typeof billedTurns !== 'object') return 0;
+    let sum = 0;
+    for (const val of Object.values(billedTurns)) {
+      const c = Array.isArray(val) ? Number(val[0]) : Number(val);
+      if (Number.isFinite(c) && c > 0) sum += c;
+    }
+    return sum;
+  }
+
+  function computeSlotSpentUSD(entry) {
+    if (!entry || typeof entry !== 'object') return 0;
+    if (Number(entry.ledgerVersion) >= LEDGER_SCHEMA_VERSION) {
+      if (entry.summaryOnly === true || (entry.billedTurns == null && entry.carriedSpentUSD == null && typeof entry.spentUSD === 'number' && Number.isFinite(entry.spentUSD))) {
+        return Math.max(0, Number(entry.spentUSD) || 0);
+      }
+      const carried = Math.max(0, Number(entry.carriedSpentUSD) || 0);
+      const settled = Math.max(0, Number(entry.settledSpentUSD) || 0);
+      const live = sumBilledTurnsMap(entry.billedTurns);
+      return Number((carried + settled + live).toFixed(6));
+    }
+    return Math.max(0, Number(entry.spentUSD) || 0);
+  }
+
+  function normalizeApiKeyLedgerSlot(v) {
+    if (!v || typeof v !== 'object') return null;
+    const isV3 = Number(v.ledgerVersion) >= LEDGER_SCHEMA_VERSION;
+    const isSummaryOnly = isV3 && (
+      v.summaryOnly === true ||
+      (v.billedTurns === undefined && v.carriedSpentUSD === undefined && typeof v.spentUSD === 'number' && Number.isFinite(v.spentUSD))
+    );
+    const billedTurns = {};
+    if (v.billedTurns && typeof v.billedTurns === 'object') {
+      for (const [tk, val] of Object.entries(v.billedTurns)) {
+        if (!tk || tk.length > 160) continue;
+        const c = Array.isArray(val) ? Number(val[0]) : Number(val);
+        const dk = Array.isArray(val) && /^\d{4}-\d{2}-\d{2}$/.test(String(val[1] || '')) ? String(val[1]) : '';
+        if (Number.isFinite(c) && c >= 0) {
+          billedTurns[tk] = [Number(c.toFixed(6)), dk];
+        }
+      }
+    }
+    const baselineTurnKeys = {};
+    if (v.baselineTurnKeys && typeof v.baselineTurnKeys === 'object') {
+      for (const [tk, dk] of Object.entries(v.baselineTurnKeys)) {
+        if (!tk || tk.length > 160) continue;
+        baselineTurnKeys[tk] = /^\d{4}-\d{2}-\d{2}$/.test(String(dk || '')) ? String(dk) : '';
+      }
+    }
+    const slot = {
+      ...(isV3 ? { ledgerVersion: LEDGER_SCHEMA_VERSION } : {}),
+      ...(v.anchorBalanceUSD != null && Number.isFinite(Number(v.anchorBalanceUSD)) ? { anchorBalanceUSD: Number(v.anchorBalanceUSD) } : {}),
+      ...(v.warnThresholdUSD != null && Number.isFinite(Number(v.warnThresholdUSD)) ? { warnThresholdUSD: Math.max(0, Number(v.warnThresholdUSD)) } : {}),
+      ...(typeof v.anchorDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.anchorDate) ? { anchorDate: v.anchorDate } : {}),
+      ...(typeof v.anchorAt === 'number' && Number.isFinite(v.anchorAt) ? { anchorAt: v.anchorAt } : {}),
+      ...(v.pendingBaseline === true ? { pendingBaseline: true } : {}),
+      hidden: Boolean(v.hidden)
+    };
+    if (isSummaryOnly) {
+      slot.summaryOnly = true;
+      slot.spentUSD = Math.max(0, Number(v.spentUSD) || 0);
+      slot.billedTurnCount = Math.max(0, Number(v.billedTurnCount) || 0);
+    } else if (isV3) {
+      slot.carriedSpentUSD = Math.max(0, Number(v.carriedSpentUSD) || 0);
+      slot.settledSpentUSD = Math.max(0, Number(v.settledSpentUSD) || 0);
+      if (typeof v.settledBeforeDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.settledBeforeDate)) {
+        slot.settledBeforeDate = v.settledBeforeDate;
+      }
+      if (typeof v.windowStartDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.windowStartDate)) {
+        slot.windowStartDate = v.windowStartDate;
+      }
+      if (typeof v.windowStartAt === 'number' && Number.isFinite(v.windowStartAt)) {
+        slot.windowStartAt = v.windowStartAt;
+      }
+      slot.baselineTurnKeys = baselineTurnKeys;
+      slot.billedTurns = billedTurns;
+      slot.spentUSD = computeSlotSpentUSD(slot);
+      slot.billedTurnCount = Object.keys(billedTurns).length;
+    } else {
+      if (typeof v.spentUSD === 'number' && Number.isFinite(v.spentUSD)) {
+        slot.spentUSD = Math.max(0, v.spentUSD);
+      }
+      if (typeof v.cursorDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.cursorDate)) {
+        slot.cursorDate = v.cursorDate;
+      }
+      if (typeof v.cursorCostUSD === 'number' && Number.isFinite(v.cursorCostUSD)) {
+        slot.cursorCostUSD = Math.max(0, v.cursorCostUSD);
+      }
+      if (typeof v.legacyGeminiCursorDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.legacyGeminiCursorDate)) {
+        slot.legacyGeminiCursorDate = v.legacyGeminiCursorDate;
+      }
+      if (typeof v.legacyGeminiCursorCostUSD === 'number' && Number.isFinite(v.legacyGeminiCursorCostUSD)) {
+        slot.legacyGeminiCursorCostUSD = Math.max(0, v.legacyGeminiCursorCostUSD);
+      }
+      if (typeof v.baselineCostUSD === 'number' && Number.isFinite(v.baselineCostUSD)) {
+        slot.baselineCostUSD = Math.max(0, v.baselineCostUSD);
+      }
+    }
+    return slot;
+  }
+
+  function normalizeApiKeyLedgerStore(rawObj) {
+    const out = { lastActiveMode: '', slots: {} };
+    if (!rawObj || typeof rawObj !== 'object') return out;
+    const rawSlots = (rawObj.slots && typeof rawObj.slots === 'object') ? rawObj.slots : rawObj;
+    out.lastActiveMode = typeof rawObj.lastActiveMode === 'string' ? rawObj.lastActiveMode.slice(0, 64) : '';
+    const entries = Object.entries(rawSlots).slice(0, 32);
+    for (const [k, v] of entries) {
+      if (!k || k === 'lastActiveMode' || k === 'slots') continue;
+      const safeKey = String(k).slice(0, 48);
+      const norm = normalizeApiKeyLedgerSlot(v);
+      if (norm) out.slots[safeKey] = norm;
+    }
+    return out;
+  }
+
+  function buildBaselineMapFromTurns(turns, minDate) {
+    const map = {};
+    if (!Array.isArray(turns)) return map;
+    for (let i = 0; i < turns.length; i++) {
+      const it = turns[i];
+      if (!Array.isArray(it) || it.length < 3) continue;
+      const tk = String(it[0] || '');
+      const dk = String(it[1] || '');
+      if (!tk || (minDate && dk && dk < minDate)) continue;
+      map[tk] = dk;
+    }
+    return map;
+  }
+
+  function anchorApiKeyLedgerSlot(rawStore, options = {}) {
+    const store = normalizeApiKeyLedgerStore(rawStore);
+    const slotId = String(options.slotId || '').slice(0, 48);
+    const bal = Number(options.anchorBalanceUSD);
+    if (!slotId || !Number.isFinite(bal)) {
+      return { store, mutated: false };
+    }
+    const rawWarn = options.warnThresholdUSD;
+    const warnThresholdUSD = (rawWarn !== null && rawWarn !== undefined && rawWarn !== '' && Number.isFinite(Number(rawWarn)))
+      ? Math.max(0, Number(Number(rawWarn).toFixed(2)))
+      : 15;
+    const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(options.todayKey || '')) ? String(options.todayKey) : getLocalTodayKey();
+    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+    const turnsReady = options.turnsReady === true;
+    const isActiveSlot = options.isActiveSlot === true;
+    const baselineTurnKeys = turnsReady ? buildBaselineMapFromTurns(options.turns, todayKey) : {};
+    if (Array.isArray(options.extraBaselineTurnKeys)) {
+      for (const tk of options.extraBaselineTurnKeys) {
+        const cleanTk = String(tk || '').trim();
+        if (cleanTk && cleanTk.length <= 160) baselineTurnKeys[cleanTk] = todayKey;
+      }
+    }
+
+    store.slots[slotId] = {
+      ledgerVersion: LEDGER_SCHEMA_VERSION,
+      anchorBalanceUSD: Number(bal.toFixed(4)),
+      warnThresholdUSD,
+      carriedSpentUSD: 0,
+      settledSpentUSD: 0,
+      windowStartDate: todayKey,
+      windowStartAt: nowMs,
+      baselineTurnKeys,
+      billedTurns: {},
+      spentUSD: 0,
+      billedTurnCount: 0,
+      pendingBaseline: !turnsReady,
+      anchorDate: todayKey,
+      anchorAt: nowMs,
+      hidden: Boolean(options.hidden)
+    };
+    if (isActiveSlot) {
+      store.lastActiveMode = `apikey:${slotId}`;
+    }
+    return { store, mutated: true };
+  }
+
+  function reconcileApiKeyLedgerStore(rawStore, context = {}) {
+    const store = normalizeApiKeyLedgerStore(rawStore);
+    const apiKeyStatus = context.apiKeyStatus;
+    if (!apiKeyStatus || typeof apiKeyStatus !== 'object' || apiKeyStatus.statusUnknown) {
+      return { store, mutated: false };
+    }
+    if (!apiKeyStatus.active) {
+      if (store.lastActiveMode !== 'subscription') {
+        store.lastActiveMode = 'subscription';
+        return { store, mutated: true };
+      }
+      return { store, mutated: false };
+    }
+
+    const slot = resolveApiKeySlotId(apiKeyStatus);
+    const modeTag = `apikey:${slot.slotId}`;
+    const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(context.todayKey || '')) ? String(context.todayKey) : getLocalTodayKey();
+    const nowMs = Number.isFinite(Number(context.nowMs)) ? Number(context.nowMs) : Date.now();
+    const turnsReady = context.turnsReady === true;
+    const snapshotComplete = context.snapshotComplete !== undefined ? Boolean(context.snapshotComplete) : turnsReady;
+    const turns = Array.isArray(context.turns) ? context.turns : [];
+    const liveTurns = Array.isArray(context.liveTurns) ? context.liveTurns : [];
+
+    let entry = store.slots[slot.slotId];
+    let mutated = false;
+
+    if (!entry || entry.anchorBalanceUSD == null || !Number.isFinite(Number(entry.anchorBalanceUSD))) {
+      if (store.lastActiveMode !== modeTag) {
+        store.lastActiveMode = modeTag;
+        mutated = true;
+      }
+      return { store, mutated };
+    }
+
+    const isV3Record = Number(entry.ledgerVersion) >= LEDGER_SCHEMA_VERSION && entry.summaryOnly !== true;
+    const needsV3Upgrade = !isV3Record;
+    const isModeSwitch = Boolean(store.lastActiveMode && store.lastActiveMode !== modeTag);
+    const needsBaseline = Boolean(entry.pendingBaseline);
+
+    if (needsV3Upgrade || isModeSwitch || needsBaseline) {
+      if (!turnsReady || !snapshotComplete) {
+        // While waiting for a complete baseline after an explicit anchor (pendingBaseline on v3),
+        // still preserve newly arrived liveTurns so post-anchor spend is never lost or later excluded.
+        if (needsBaseline && isV3Record && !isModeSwitch && liveTurns.length > 0) {
+          if (!entry.baselineTurnKeys || typeof entry.baselineTurnKeys !== 'object') entry.baselineTurnKeys = {};
+          if (!entry.billedTurns || typeof entry.billedTurns !== 'object') entry.billedTurns = {};
+          const wDate = entry.windowStartDate || entry.anchorDate || todayKey;
+          for (let i = 0; i < liveTurns.length; i++) {
+            const it = liveTurns[i];
+            if (!Array.isArray(it) || it.length < 3) continue;
+            const tk = String(it[0] || '');
+            const dk = String(it[1] || '');
+            const rawCost = Number(it[2]);
+            if (!tk || !/^\d{4}-\d{2}-\d{2}$/.test(dk) || !Number.isFinite(rawCost) || rawCost < 0) continue;
+            if (dk < wDate) continue;
+            if (Object.prototype.hasOwnProperty.call(entry.baselineTurnKeys, tk)) continue;
+            const cost = Number(rawCost.toFixed(6));
+            const prev = entry.billedTurns[tk];
+            if (!prev || Math.abs(prev[0] - cost) > 1e-6 || prev[1] !== dk) {
+              entry.billedTurns[tk] = [cost, dk];
+              mutated = true;
+            }
+          }
+          if (mutated) {
+            entry.spentUSD = computeSlotSpentUSD(entry);
+            entry.billedTurnCount = Object.keys(entry.billedTurns).length;
+          }
+          return { store, mutated };
+        }
+        return { store, mutated: false };
+      }
+      const preserveBilled = needsBaseline && isV3Record && !isModeSwitch && entry.billedTurns && typeof entry.billedTurns === 'object'
+        ? { ...entry.billedTurns }
+        : {};
+      const carried = needsBaseline && isV3Record
+        ? Math.max(0, Number(entry.carriedSpentUSD) || 0)
+        : computeSlotSpentUSD(entry);
+      const startDate = (needsBaseline && !isModeSwitch && entry.windowStartDate) ? entry.windowStartDate : todayKey;
+      const nextBaseline = buildBaselineMapFromTurns(turns, startDate);
+      // Never exclude turns that were already recorded live after anchoring while baseline was pending.
+      for (const billedTk of Object.keys(preserveBilled)) {
+        delete nextBaseline[billedTk];
+      }
+      if (needsBaseline && isV3Record && !isModeSwitch && entry.baselineTurnKeys && typeof entry.baselineTurnKeys === 'object') {
+        for (const [extraTk, extraDk] of Object.entries(entry.baselineTurnKeys)) {
+          if (!Object.prototype.hasOwnProperty.call(preserveBilled, extraTk)) {
+            nextBaseline[extraTk] = extraDk;
+          }
+        }
+      }
+      entry = {
+        ledgerVersion: LEDGER_SCHEMA_VERSION,
+        anchorBalanceUSD: Number(entry.anchorBalanceUSD),
+        warnThresholdUSD: entry.warnThresholdUSD != null ? Math.max(0, Number(entry.warnThresholdUSD)) : 15,
+        carriedSpentUSD: Number(carried.toFixed(6)),
+        settledSpentUSD: 0,
+        windowStartDate: startDate,
+        windowStartAt: nowMs,
+        baselineTurnKeys: nextBaseline,
+        billedTurns: preserveBilled,
+        spentUSD: 0,
+        billedTurnCount: Object.keys(preserveBilled).length,
+        pendingBaseline: false,
+        anchorDate: entry.anchorDate || todayKey,
+        anchorAt: Number(entry.anchorAt) || nowMs,
+        hidden: Boolean(entry.hidden)
+      };
+      entry.spentUSD = computeSlotSpentUSD(entry);
+      store.slots[slot.slotId] = entry;
+      store.lastActiveMode = modeTag;
+      mutated = true;
+    } else if (store.lastActiveMode !== modeTag) {
+      store.lastActiveMode = modeTag;
+      mutated = true;
+    }
+
+    if (!entry.baselineTurnKeys || typeof entry.baselineTurnKeys !== 'object') entry.baselineTurnKeys = {};
+    if (!entry.billedTurns || typeof entry.billedTurns !== 'object') entry.billedTurns = {};
+
+    const windowDate = entry.windowStartDate || entry.anchorDate || todayKey;
+    const minDate = (entry.settledBeforeDate && entry.settledBeforeDate > windowDate)
+      ? entry.settledBeforeDate
+      : windowDate;
+
+    const ingestBatch = batch => {
+      if (!Array.isArray(batch) || batch.length === 0) return;
+      for (let i = 0; i < batch.length; i++) {
+        const it = batch[i];
+        if (!Array.isArray(it) || it.length < 3) continue;
+        const tk = String(it[0] || '');
+        const dk = String(it[1] || '');
+        const rawCost = Number(it[2]);
+        if (!tk || !/^\d{4}-\d{2}-\d{2}$/.test(dk) || !Number.isFinite(rawCost) || rawCost < 0) continue;
+        if (dk < minDate) continue;
+        if (Object.prototype.hasOwnProperty.call(entry.baselineTurnKeys, tk)) continue;
+        const cost = Number(rawCost.toFixed(6));
+        const prev = entry.billedTurns[tk];
+        if (!prev || Math.abs(prev[0] - cost) > 1e-6 || prev[1] !== dk) {
+          entry.billedTurns[tk] = [cost, dk];
+          mutated = true;
+        }
+      }
+    };
+
+    if (turnsReady) ingestBatch(turns);
+    if (liveTurns.length > 0) ingestBatch(liveTurns);
+
+    if (turnsReady && snapshotComplete) {
+      const cutoffDate = shiftLocalYmd(todayKey, -2);
+      if (cutoffDate) {
+        let settledDelta = 0;
+        for (const [tk, val] of Object.entries(entry.billedTurns)) {
+          const dk = Array.isArray(val) ? String(val[1] || '') : '';
+          const c = Array.isArray(val) ? Number(val[0]) : 0;
+          if (dk && dk < cutoffDate) {
+            if (Number.isFinite(c) && c > 0) settledDelta += c;
+            delete entry.billedTurns[tk];
+            mutated = true;
+          }
+        }
+        if (settledDelta > 0) {
+          entry.settledSpentUSD = Number(((entry.settledSpentUSD || 0) + settledDelta).toFixed(6));
+        }
+        for (const [tk, dk] of Object.entries(entry.baselineTurnKeys)) {
+          if (dk && dk < cutoffDate) {
+            delete entry.baselineTurnKeys[tk];
+            mutated = true;
+          }
+        }
+        if (!entry.settledBeforeDate || cutoffDate > entry.settledBeforeDate) {
+          entry.settledBeforeDate = cutoffDate;
+          mutated = true;
+        }
+      }
+    }
+
+    const nextSpent = computeSlotSpentUSD(entry);
+    const nextCount = Object.keys(entry.billedTurns).length;
+    if (Math.abs((entry.spentUSD || 0) - nextSpent) > 1e-6) {
+      entry.spentUSD = nextSpent;
+      mutated = true;
+    }
+    if (entry.billedTurnCount !== nextCount) {
+      entry.billedTurnCount = nextCount;
+      mutated = true;
+    }
+
+    return { store, mutated };
+  }
+
   function resolveApiKeySlotId(apiKeyStatus) {
     const rawSuffix = typeof apiKeyStatus?.savedKeySuffix === 'string' ? apiKeyStatus.savedKeySuffix.trim() : '';
     const safeSuffix = rawSuffix.replace(/[^a-zA-Z0-9_-]/g, '').slice(-8);
@@ -569,6 +951,34 @@
       suffix: '',
       displayMask: '当前 Key'
     };
+  }
+
+  function computeGeminiActualCostSinceDate(dailyMap, sinceDate = '', options = {}) {
+    if (!dailyMap || typeof dailyMap !== 'object') return 0;
+    const cleanSince = /^\d{4}-\d{2}-\d{2}$/.test(String(sinceDate || '')) ? String(sinceDate) : '';
+    let sumUSD = 0;
+    for (const [dKey, rec] of Object.entries(dailyMap)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dKey) || !rec) continue;
+      if (cleanSince && dKey < cleanSince) continue;
+      const rawModels = (rec.models && typeof rec.models === 'object') ? rec.models : null;
+      if (!rawModels) continue;
+      for (const [mKey, mVal] of Object.entries(rawModels)) {
+        if (!mVal || !isGeminiApiKeyModel(mKey, options.cascadeModelConfigs)) continue;
+        const mInp = Math.max(0, Number(mVal.input) || 0);
+        const mCac = Math.max(0, Number(mVal.cache) || 0);
+        const mOut = Math.max(0, Number(mVal.output) || 0);
+        const mTot = Math.max(0, Number(mVal.total) || (mInp + mCac + mOut));
+        if (mTot <= 0) continue;
+        const rates = getModelRates(mKey, {
+          pricingMode: 'actual',
+          dateKey: dKey,
+          cascadeModelConfigs: options.cascadeModelConfigs
+        });
+        const c = computeBucketRawCost(mInp, mCac, mOut, mTot, rates);
+        sumUSD += Number(c.costUSD) || 0;
+      }
+    }
+    return sumUSD;
   }
 
   function computeStandardCostSinceDate(dailyMap, sinceDate = '', options = {}) {
@@ -1901,6 +2311,13 @@
     normalizeQuotaWindowKind,
     normalizeQuotaSummary,
     resolveApiKeySlotId,
+    isGeminiApiKeyModel,
+    LEDGER_SCHEMA_VERSION,
+    shiftLocalYmd,
+    normalizeApiKeyLedgerStore,
+    anchorApiKeyLedgerSlot,
+    reconcileApiKeyLedgerStore,
+    computeGeminiActualCostSinceDate,
     computeStandardCostSinceDate,
     evaluateApiKeyBalance,
     getLvlForRange,

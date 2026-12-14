@@ -25,6 +25,8 @@ const {
   empty,
   measure,
   normalizeModelFamily,
+  isGeminiApiKeyModel,
+  shiftLocalYmd,
   calculateTurnCost
 } = require('./meter-core');
 
@@ -191,6 +193,7 @@ const ALLOWED_LS_METHODS = new Set([
   'GetAllCascadeTrajectories',
   'GetUserStatus',
   'GetGeminiApiKeyStatus',
+  'SetGeminiApiKey',
   'RetrieveUserQuotaSummary'
 ]);
 
@@ -531,7 +534,127 @@ async function collectQuotaStatusAsync(origin, options = {}) {
 
 async function collectQuotaStatusJsonAsync(origin, options = {}) {
   const payload = await collectQuotaStatusAsync(origin, options);
-  return { json: JSON.stringify(payload) };
+  return { json: JSON.stringify(payload), payload };
+}
+
+async function setGeminiApiKeyAsync(origin, apiKey, options = {}) {
+  if (!isLocalOrigin(origin)) {
+    throw new Error('无效本机服务地址');
+  }
+  const csrfHint = typeof options.csrfToken === 'string' ? options.csrfToken.trim() : '';
+  let token = csrfHint;
+  if (!token) {
+    const hostMeta = await fetchHostUserMeta(origin, false, '');
+    token = hostMeta?.csrfToken || '';
+  }
+  if (!token) {
+    const authErr = new Error('未取得本机鉴权配置');
+    authErr.code = 'AUTH';
+    throw authErr;
+  }
+  const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  try {
+    await request(origin, 'SetGeminiApiKey', { apiKey: cleanKey }, token);
+  } catch (err) {
+    if (err && err.code === 'AUTH') {
+      quotaStatusByOrigin.delete(origin);
+      throw err;
+    }
+    const rawMsg = String(err?.message || '切换 API Key 失败');
+    const safeMsg = cleanKey ? rawMsg.split(cleanKey).join('[REDACTED]') : rawMsg;
+    const safeErr = new Error(safeMsg);
+    if (err?.statusCode) safeErr.statusCode = err.statusCode;
+    throw safeErr;
+  }
+  quotaStatusByOrigin.delete(origin);
+  hostMetaByOrigin.delete(origin);
+  const payload = await collectQuotaStatusAsync(origin, { force: true, csrfToken: token });
+  return { payload, json: JSON.stringify(payload) };
+}
+
+function canonicalizeTurnRid(rawRid, convId, fallbackIdx, dk) {
+  const s = String(rawRid || '').trim();
+  if (!s) return `idx:${fallbackIdx}:${dk}`;
+  // Canonicalize legacy token-count-suffixed fallback IDs (`<convId>:<idx>:<steps>:<inp>:<out>`)
+  // to the stable token-count-independent form (`idx:<idx>:<steps>`) so rescans never change turnKey.
+  const legacyPrefix = `${convId}:`;
+  if (convId && s.startsWith(legacyPrefix)) {
+    const tail = s.slice(legacyPrefix.length);
+    const m = tail.match(/^(\d+):([^:]*):\d+:\d+$/);
+    if (m) return `idx:${m[1]}:${m[2]}`;
+  }
+  return s;
+}
+
+function extractRecentGeminiTurnsFromAttrCache(attrCache, lookbackDays = 7, todayKeyOverride = '') {
+  const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(todayKeyOverride || ''))
+    ? String(todayKeyOverride)
+    : formatLocalDateKey(new Date());
+  const cutoffDate = shiftLocalYmd(todayKey, -Math.max(1, Number(lookbackDays) || 7)) || todayKey;
+  const configs = Array.isArray(attrCache?.cascadeModelConfigs) ? attrCache.cascadeModelConfigs : [];
+  const convs = attrCache?.conversations;
+  const turns = [];
+  if (!convs || typeof convs !== 'object') {
+    return { todayKey, cutoffDate, turns };
+  }
+  for (const [convId, entry] of Object.entries(convs)) {
+    const items = Array.isArray(entry?.items) ? entry.items : [];
+    if (items.length === 0) continue;
+    const seenRids = new Set();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!Array.isArray(it) || it.length < 6) continue;
+      const [rid, rawOrKey, dateKey, inpRaw, cacRaw, outRaw] = it;
+      const dk = typeof dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateKey) ? dateKey : '';
+      if (!dk || dk < cutoffDate) continue;
+      const dedup = canonicalizeTurnRid(rid, convId, i, dk);
+      if (seenRids.has(dedup)) continue;
+      seenRids.add(dedup);
+      if (!isGeminiApiKeyModel(rawOrKey, configs)) continue;
+      const inp = Math.max(0, Number(inpRaw) || 0);
+      const cac = Math.max(0, Number(cacRaw) || 0);
+      const out = Math.max(0, Number(outRaw) || 0);
+      if (inp + cac + out <= 0) continue;
+      const calc = calculateTurnCost(
+        { rawModel: rawOrKey, input: inp, cache: cac, output: out, dateKey: dk },
+        { pricingMode: 'actual', cascadeModelConfigs: configs }
+      );
+      if (calc.costUSD >= 0) {
+        turns.push([`${convId}:${dedup}`, dk, calc.costUSD]);
+      }
+    }
+  }
+  return { todayKey, cutoffDate, turns };
+}
+
+function extractGeminiTurnsFromLiveRows(convId, liveRows, cascadeModelConfigs = [], todayKeyOverride = '') {
+  if (!convId || !Array.isArray(liveRows) || liveRows.length === 0) return [];
+  const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(todayKeyOverride || ''))
+    ? String(todayKeyOverride)
+    : formatLocalDateKey(new Date());
+  const configs = Array.isArray(cascadeModelConfigs) ? cascadeModelConfigs : [];
+  const out = [];
+  for (let i = 0; i < liveRows.length; i++) {
+    const row = liveRows[i];
+    if (!row || typeof row !== 'object') continue;
+    const rid = String(row.rid || '').trim();
+    const rawModel = String(row.rawModel || '').trim();
+    if (!rid || !rawModel) continue;
+    if (!isGeminiApiKeyModel(rawModel, configs)) continue;
+    const inp = Math.max(0, Number(row.input) || 0);
+    const cac = Math.max(0, Number(row.cache) || 0);
+    const outTok = Math.max(0, Number(row.output) || 0);
+    if (inp + cac + outTok <= 0) continue;
+    const dk = /^\d{4}-\d{2}-\d{2}$/.test(String(row.dateKey || '')) ? String(row.dateKey) : todayKey;
+    const calc = calculateTurnCost(
+      { rawModel, input: inp, cache: cac, output: outTok, dateKey: dk },
+      { pricingMode: 'actual', cascadeModelConfigs: configs }
+    );
+    if (calc.costUSD >= 0) {
+      out.push([`${convId}:${rid}`, dk, calc.costUSD]);
+    }
+  }
+  return out;
 }
 
 async function fetchHostUserMeta(origin, force = false, csrfHint = '') {
@@ -3440,7 +3563,7 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
               const out = Math.max(0, Number(u.outputTokens) || 0);
               if (inp + cac + out <= 0) continue;
 
-              const rid = String(u.responseId || u.messageId || `${convId}:${r}:${(g.stepIndices || []).join(',')}:${inp}:${out}`);
+              const rid = String(u.responseId || u.messageId || `idx:${r}:${(g.stepIndices || []).join(',')}`);
               const rawModel = String(cm.modelDisplayName || cm.responseModel || u.responseModel || u.model || cm.model || '');
               const modelKey = normalizeModelFamily(rawModel, attrCache.cascadeModelConfigs) || rawModel || 'unattributed';
               usageTuples.push({
@@ -3523,10 +3646,13 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
   }
 
   const out = finalizeTokenHistoryOutput(scanCtx, attrCache);
+  const recentGemini = extractRecentGeminiTurnsFromAttrCache(attrCache, 7);
   return {
     json: JSON.stringify(out),
     hasModels: Boolean(out.hasModelAttribution),
     attrIncomplete,
+    recentGeminiTurns: recentGemini.turns,
+    cascadeModelConfigs: attrCache.cascadeModelConfigs || [],
     stats: scanCtx.stats
   };
 }
@@ -3550,6 +3676,8 @@ if (IS_COLLECTOR_WORKER && parentPort) {
             json: res.json,
             hasModels: res.hasModels,
             attrIncomplete: Boolean(res.attrIncomplete),
+            recentGeminiTurns: res.recentGeminiTurns || [],
+            cascadeModelConfigs: res.cascadeModelConfigs || [],
             stats: res.stats
           });
         } catch (err) {
@@ -3820,6 +3948,9 @@ async function collectTokenHistoryJsonAsync(options = {}) {
   ) {
     return {
       json: cachedTokenHistoryEntry.json,
+      recentGeminiTurns: cachedTokenHistoryEntry.recentGeminiTurns || [],
+      cascadeModelConfigs: cachedTokenHistoryEntry.cascadeModelConfigs || [],
+      attrIncomplete: Boolean(cachedTokenHistoryEntry.attrIncomplete),
       stats: { mode: 'memory-cache', sweep: 'none', scanMs: 0, indexLoadMs: 0, filesHit: 0, filesTail: 0, filesFull: 0, bytesRead: 0 }
     };
   }
@@ -3854,10 +3985,18 @@ async function collectTokenHistoryJsonAsync(options = {}) {
           at: Date.now(),
           hasModels: Boolean(msg.hasModels),
           attrIncomplete: Boolean(msg.attrIncomplete),
+          recentGeminiTurns: Array.isArray(msg.recentGeminiTurns) ? msg.recentGeminiTurns : [],
+          cascadeModelConfigs: Array.isArray(msg.cascadeModelConfigs) ? msg.cascadeModelConfigs : [],
           json: msg.json,
           obj: null
         };
-        return { json: msg.json, stats: msg.stats };
+        return {
+          json: msg.json,
+          recentGeminiTurns: cachedTokenHistoryEntry.recentGeminiTurns,
+          cascadeModelConfigs: cachedTokenHistoryEntry.cascadeModelConfigs,
+          attrIncomplete: cachedTokenHistoryEntry.attrIncomplete,
+          stats: msg.stats
+        };
       } catch (err) {
         if (err && !/collector_worker|ready timeout|Simulated worker|watchdog|exited/i.test(err.message || '') && collectorWorkerFailures === 0) {
           throw err;
@@ -3873,10 +4012,18 @@ async function collectTokenHistoryJsonAsync(options = {}) {
       at: Date.now(),
       hasModels: Boolean(fallbackRes.hasModels),
       attrIncomplete: Boolean(fallbackRes.attrIncomplete),
+      recentGeminiTurns: Array.isArray(fallbackRes.recentGeminiTurns) ? fallbackRes.recentGeminiTurns : [],
+      cascadeModelConfigs: Array.isArray(fallbackRes.cascadeModelConfigs) ? fallbackRes.cascadeModelConfigs : [],
       json: fallbackRes.json,
       obj: null
     };
-    return { json: fallbackRes.json, stats: fallbackRes.stats };
+    return {
+      json: fallbackRes.json,
+      recentGeminiTurns: cachedTokenHistoryEntry.recentGeminiTurns,
+      cascadeModelConfigs: cachedTokenHistoryEntry.cascadeModelConfigs,
+      attrIncomplete: cachedTokenHistoryEntry.attrIncomplete,
+      stats: fallbackRes.stats
+    };
   })();
 
   if (!options.homeDir) activeHistoryJobPromise = run;
@@ -3974,6 +4121,9 @@ module.exports = {
   collectTokenHistoryJsonAsync,
   collectQuotaStatusAsync,
   collectQuotaStatusJsonAsync,
+  setGeminiApiKeyAsync,
+  extractRecentGeminiTurnsFromAttrCache,
+  extractGeminiTurnsFromLiveRows,
   pollGeneratorMetadataJsonAsync,
   ALLOWED_LS_METHODS,
   parsePlannerStepLine,

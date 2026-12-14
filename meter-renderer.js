@@ -14,6 +14,11 @@
     calculateSessionCost,
     normalizeQuotaSummary,
     resolveApiKeySlotId,
+    isGeminiApiKeyModel,
+    normalizeApiKeyLedgerStore,
+    anchorApiKeyLedgerSlot,
+    reconcileApiKeyLedgerStore,
+    computeGeminiActualCostSinceDate,
     computeStandardCostSinceDate,
     evaluateApiKeyBalance,
     applyPostCompactionContext,
@@ -57,7 +62,7 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.3.3';
+  const METER_VERSION = '3.4.0';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const QUOTA_RING_RADIUS = RING_RADIUS;
@@ -304,6 +309,8 @@
     #badge-quota[data-tone="warn"] .quota-ring-fill{stroke:var(--ag-warn)}
     #badge-quota[data-tone="danger"] .quota-ring-fill{stroke:var(--ag-danger)}
     .quota-key-icon{width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;opacity:0.88}
+    .quota-pending-dot{width:5px;height:5px;border-radius:50%;background:var(--ag-warn);flex-shrink:0;margin-left:1px}
+    .quota-pending-dot[hidden]{display:none!important}
 
     #badge-tokens{color:var(--ag-custom-token-total,var(--ag-toolbar-fg))}
     #badge-tokens:hover,#badge-tokens:focus-visible,#badge-tokens[aria-expanded="true"]{color:var(--ag-custom-token-total,var(--ag-toolbar-fg-hover))}
@@ -495,6 +502,70 @@
     }
     .ak-btn-ghost:hover{background:var(--ag-toolbar-bg-hover);color:var(--ag-text-primary)}
     .ak-meta{font-size:var(--ag-fs-meta);color:var(--ag-text-muted);margin-top:7px;line-height:1.45;font-variant-numeric:tabular-nums}
+    .kv-restart-bar{
+      display:flex;align-items:center;justify-content:space-between;gap:8px;
+      padding:7px 9px;margin-bottom:9px;border-radius:var(--ag-radius-md);
+      background:var(--ag-well);border:1px solid var(--ag-border);
+    }
+    .kv-restart-bar[hidden]{display:none!important}
+    .kv-restart-msg{font-size:var(--ag-fs-meta);color:var(--ag-warn);line-height:1.35;min-width:0;flex:1}
+    .kv-relaunch-btn{flex-shrink:0;height:23px;padding:0 10px}
+    .kv-sec{margin-top:10px;padding-top:9px;border-top:1px solid var(--ag-hairline)}
+    .kv-sec[hidden]{display:none!important}
+    .kv-hdr{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
+    .kv-title{font-size:var(--ag-fs-meta);font-weight:var(--ag-w-semibold);color:var(--ag-text-secondary)}
+    .kv-link-btn{
+      font-size:var(--ag-fs-meta);color:var(--ag-accent);font-weight:var(--ag-w-medium);
+      height:22px;padding:0 6px;border-radius:var(--ag-radius-full);
+      transition:background-color .12s ease;
+    }
+    .kv-link-btn:hover{background:var(--ag-toolbar-bg-hover)}
+    .kv-list{display:flex;flex-direction:column;gap:4px;max-height:152px;overflow-y:auto}
+    .kv-list:empty{display:none}
+    .kv-row{
+      display:flex;align-items:center;justify-content:space-between;gap:6px;
+      min-height:28px;padding:3px 7px;border-radius:var(--ag-radius-md);
+      background:var(--ag-well);border:1px solid transparent;
+    }
+    .kv-row[data-active="true"]{border-color:var(--ag-border)}
+    .kv-row-main{display:flex;align-items:center;gap:5px;min-width:0;flex:1;overflow:hidden}
+    .kv-row-name{font-size:var(--ag-fs-meta);font-weight:var(--ag-w-medium);color:var(--ag-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .kv-row-mask{font-family:var(--ag-font-mono);font-size:10.5px;color:var(--ag-text-muted);flex-shrink:0}
+    .kv-row-bal{font-family:var(--ag-font-mono);font-size:10.5px;color:var(--ag-text-secondary);flex-shrink:0;font-variant-numeric:tabular-nums}
+    .kv-row-bal[data-tone="warn"]{color:var(--ag-warn)}
+    .kv-row-bal[data-tone="danger"]{color:var(--ag-danger)}
+    .kv-row-ops{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
+    .kv-tag{font-size:10.5px;color:var(--ag-text-muted);padding:0 4px;white-space:nowrap}
+    .kv-tag[data-tone="accent"]{color:var(--ag-accent);font-weight:var(--ag-w-medium)}
+    .kv-tag[data-tone="warn"]{color:var(--ag-warn);font-weight:var(--ag-w-medium)}
+    .kv-mini-btn{
+      height:21px;padding:0 8px;border-radius:var(--ag-radius-full);
+      border:1px solid var(--ag-border);color:var(--ag-text-secondary);font-size:10.5px;
+      transition:background-color .12s ease,color .12s ease,border-color .12s ease;
+    }
+    .kv-mini-btn:hover{background:var(--ag-toolbar-bg-hover);color:var(--ag-text-primary)}
+    .kv-mini-btn:disabled{opacity:0.5;pointer-events:none}
+    .kv-del-btn{
+      height:21px;min-width:21px;padding:0 5px;border-radius:var(--ag-radius-full);
+      color:var(--ag-text-muted);font-size:11px;line-height:1;
+      transition:background-color .12s ease,color .12s ease;
+    }
+    .kv-del-btn:hover{background:var(--ag-toolbar-bg-hover);color:var(--ag-danger)}
+    .kv-del-btn[data-confirm="true"]{color:var(--ag-danger);font-size:10.5px;border:1px solid var(--ag-danger);padding:0 6px}
+    .kv-add-form{display:flex;flex-direction:column;gap:6px;margin-top:7px;padding-top:7px;border-top:1px solid var(--ag-hairline)}
+    .kv-add-form[hidden]{display:none!important}
+    .kv-key-row{display:flex;align-items:center;gap:5px}
+    .kv-key-input{flex:1;min-width:0}
+    .kv-paste-btn{flex-shrink:0;height:28px;padding:0 9px;border-radius:var(--ag-radius-md)}
+    .kv-sub-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+    .kv-add-actions{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:2px}
+    .kv-add-actions-right{display:inline-flex;align-items:center;gap:5px}
+    .kv-sec-note{font-size:10.5px;color:var(--ag-text-muted);line-height:1.4}
+    .kv-msg{font-size:var(--ag-fs-meta);color:var(--ag-text-muted);line-height:1.4;margin-top:4px}
+    .kv-msg[hidden]{display:none!important}
+    .kv-msg[data-tone="danger"]{color:var(--ag-danger)}
+    .kv-msg[data-tone="warn"]{color:var(--ag-warn)}
+    .kv-msg[data-tone="accent"]{color:var(--ag-accent)}
 
     .panel-header-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid var(--ag-hairline);padding-bottom:9px;margin-bottom:11px}
     .panel-title{display:flex;align-items:baseline;gap:6px;min-width:0}
@@ -861,6 +932,7 @@
       </svg>
     </span>
     <span id="quota-amount">--</span>
+    <span id="quota-pending-dot" class="quota-pending-dot" hidden aria-hidden="true"></span>
   </button>
 
   <!-- 顶部基本单元 4: 累计 Token 用量 -->
@@ -1041,6 +1113,11 @@
       </div>
     </div>
 
+    <div id="ak-restart-banner" class="kv-restart-bar" hidden>
+      <span id="ak-restart-msg" class="kv-restart-msg">通道已变更，重启后生效</span>
+      <button id="ak-relaunch-btn" class="ak-btn-primary kv-relaunch-btn" type="button">立即重启</button>
+    </div>
+
     <div id="quota-view-sub">
       <div id="quota-groups-list"></div>
     </div>
@@ -1060,7 +1137,7 @@
           <div id="ak-stat-anchor" class="key-stat-val">—</div>
         </div>
       </div>
-      <div id="ak-calib-meta" class="ak-meta">按当前 API Key 尾号独立分槽记忆，每轮按官方标准单价实时倒扣。</div>
+      <div id="ak-calib-meta" class="ak-meta">按当前 API Key 尾号独立分槽，按唯一轮次仅计 Gemini 模型实付价实时倒扣。</div>
       <div class="ak-form">
         <label class="ak-field" for="ak-input-balance">
           <span class="ak-lbl">当前基准余额 ($)</span>
@@ -1078,6 +1155,34 @@
         </div>
         <button id="ak-save-btn" class="ak-btn-primary" type="button">保存定锚</button>
       </div>
+    </div>
+
+    <div id="quota-channel-sec" class="kv-sec" hidden>
+      <div class="kv-hdr">
+        <span class="kv-title">计费通道</span>
+        <button id="kv-toggle-add-btn" class="kv-link-btn" type="button">+ 添加 Key</button>
+      </div>
+      <div id="kv-list" class="kv-list"></div>
+      <div id="kv-add-form" class="kv-add-form" hidden>
+        <div class="kv-key-row">
+          <input id="kv-input-key" class="ak-input kv-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Ctrl+V 粘贴 Gemini API Key" />
+          <button id="kv-paste-btn" class="ak-btn-ghost kv-paste-btn" type="button" title="粘贴剪贴板中的 API Key">粘贴</button>
+        </div>
+        <div class="kv-sub-grid">
+          <input id="kv-input-label" class="ak-input" type="text" maxlength="32" placeholder="备注（如 GDP 赠金）" />
+          <input id="kv-input-balance" class="ak-input" type="number" step="0.01" placeholder="初始余额 $（可选）" />
+        </div>
+        <div id="kv-add-msg" class="kv-msg" hidden></div>
+        <div class="kv-add-actions">
+          <button id="kv-add-cancel-btn" class="ak-btn-ghost" type="button">取消</button>
+          <div class="kv-add-actions-right">
+            <button id="kv-add-save-btn" class="ak-btn-ghost" type="button">仅保存</button>
+            <button id="kv-add-activate-btn" class="ak-btn-primary" type="button">保存并启用</button>
+          </div>
+        </div>
+        <div class="kv-sec-note">系统 DPAPI / Keychain 本地加密托管，仅用于切换本机官方配置</div>
+      </div>
+      <div id="kv-status-msg" class="kv-msg" hidden></div>
     </div>
   </section>
 
@@ -2919,6 +3024,7 @@
       closeColorPicker();
       pContext.hidden = true;
       if (pQuota) pQuota.hidden = true;
+      resetVaultAddForm(true);
       pTokens.hidden = false;
       bContext.setAttribute('aria-expanded', 'false');
       bSpeed?.setAttribute('aria-expanded', 'false');
@@ -2943,7 +3049,7 @@
       renderQuotaCapsuleAndPanel(true);
       syncHostStackingElevation(true);
       positionFloatingPanels();
-      if (!quotaHostState.apiKeyStatus?.active && typeof window !== 'undefined' && typeof window.contextMeterAPI?.getQuotaStatus === 'function') {
+      if (typeof window !== 'undefined' && typeof window.contextMeterAPI?.getQuotaStatus === 'function') {
         void syncQuotaStatus(false);
       }
     } else if (target === 'context') {
@@ -2952,6 +3058,7 @@
       closeColorPicker();
       pTokens.hidden = true;
       if (pQuota) pQuota.hidden = true;
+      resetVaultAddForm(true);
       pContext.hidden = false;
       bContext.setAttribute('aria-expanded', 'true');
       bSpeed?.setAttribute('aria-expanded', 'true');
@@ -2963,6 +3070,7 @@
       pContext.hidden = true;
       pTokens.hidden = true;
       if (pQuota) pQuota.hidden = true;
+      resetVaultAddForm(true);
       bContext.setAttribute('aria-expanded', 'false');
       bSpeed?.setAttribute('aria-expanded', 'false');
       bQuota?.setAttribute('aria-expanded', 'false');
@@ -3030,17 +3138,34 @@
   el('close-tokens')?.addEventListener('click', () => showPanel('none'));
   el('close-quota')?.addEventListener('click', () => showPanel('none'));
   el('quota-refresh-btn')?.addEventListener('click', () => { void syncQuotaStatus(true); });
-  el('ak-save-btn')?.addEventListener('click', () => saveApiKeyAnchorFromForm());
-  el('ak-clear-btn')?.addEventListener('click', () => clearActiveApiKeyAnchor());
+  el('ak-save-btn')?.addEventListener('click', () => { void saveApiKeyAnchorFromForm(); });
+  el('ak-clear-btn')?.addEventListener('click', () => { void clearActiveApiKeyAnchor(); });
   el('ak-hide-btn')?.addEventListener('click', () => {
-    setActiveApiKeyHidden(true);
+    void setActiveApiKeyHidden(true);
     showPanel('none');
   });
   for (const inputId of ['ak-input-balance', 'ak-input-warn']) {
     el(inputId)?.addEventListener('keydown', e => {
       if (e?.key === 'Enter') {
         e.preventDefault?.();
-        saveApiKeyAnchorFromForm();
+        void saveApiKeyAnchorFromForm();
+      }
+    });
+  }
+  el('ak-relaunch-btn')?.addEventListener('click', () => { void triggerHostRelaunch(); });
+  el('kv-toggle-add-btn')?.addEventListener('click', () => { toggleVaultAddForm(); });
+  el('kv-paste-btn')?.addEventListener('click', () => { void fillVaultKeyFromClipboard(); });
+  el('kv-add-cancel-btn')?.addEventListener('click', () => { resetVaultAddForm(true); });
+  el('kv-add-save-btn')?.addEventListener('click', () => { void submitVaultAddForm(false); });
+  el('kv-add-activate-btn')?.addEventListener('click', () => { void submitVaultAddForm(true); });
+  for (const inputId of ['kv-input-key', 'kv-input-label', 'kv-input-balance']) {
+    el(inputId)?.addEventListener('keydown', e => {
+      if (e?.key === 'Enter') {
+        e.preventDefault?.();
+        void submitVaultAddForm(true);
+      } else if (e?.key === 'Escape') {
+        e.preventDefault?.();
+        resetVaultAddForm(true);
       }
     });
   }
@@ -3895,7 +4020,6 @@
     computeTimelineWindow();
     renderActiveHeatView(true);
     hasConfirmedTokenHistory = true;
-    markLiveSessionSyncedToDisk();
     reconcileActiveApiKeySpend();
     renderQuotaCapsuleAndPanel(false);
     if (state.route) render();
@@ -3903,13 +4027,22 @@
   }
 
   // =========================================================================
-  // 模块 4.5: 弹药余量槽（账号订阅 5h/7d 短板配额 ⇄ 按尾号隔离的 API Key 实时倒扣余额）
+  // 模块 4.5: 弹药余量槽（订阅 5h/7d 配额 ⇄ 按唯一轮次精准倒扣的 API Key 账本 & 加密通道切换）
   // =========================================================================
-  const APIKEY_LEDGER_STORAGE_KEY = 'ag_apikey_ledgers_v2';
+  const APIKEY_LEDGER_STORAGE_KEY = 'ag_apikey_ledgers_v3';
   let hasConfirmedTokenHistory = false;
-  let apiKeyLedgerStore = { lastActiveMode: '', slots: {} };
+  let apiKeyLedgerStore = typeof normalizeApiKeyLedgerStore === 'function'
+    ? normalizeApiKeyLedgerStore(null)
+    : { lastActiveMode: '', slots: {} };
+
+  function hasMainProcessLedgerAuthority() {
+    return typeof window !== 'undefined' && typeof window.contextMeterAPI?.anchorApiKeyLedger === 'function';
+  }
 
   function normalizeLoadedLedgerStore(rawObj) {
+    if (typeof normalizeApiKeyLedgerStore === 'function') {
+      return normalizeApiKeyLedgerStore(rawObj);
+    }
     if (!rawObj || typeof rawObj !== 'object') return { lastActiveMode: '', slots: {} };
     if (rawObj.slots && typeof rawObj.slots === 'object') {
       return {
@@ -3920,26 +4053,42 @@
     return { lastActiveMode: '', slots: { ...rawObj } };
   }
 
+  function adoptAuthoritativeLedgerStore(rawStore) {
+    if (!rawStore || typeof rawStore !== 'object') return;
+    apiKeyLedgerStore = normalizeLoadedLedgerStore(rawStore);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(APIKEY_LEDGER_STORAGE_KEY, JSON.stringify(apiKeyLedgerStore));
+      }
+    } catch {}
+  }
+
   try {
     if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(APIKEY_LEDGER_STORAGE_KEY) || localStorage.getItem('ag_apikey_ledgers_v1');
+      const raw = localStorage.getItem(APIKEY_LEDGER_STORAGE_KEY) ||
+        localStorage.getItem('ag_apikey_ledgers_v2') ||
+        localStorage.getItem('ag_apikey_ledgers_v1');
       if (raw) {
         apiKeyLedgerStore = normalizeLoadedLedgerStore(JSON.parse(raw));
       }
     }
   } catch {}
 
-  function persistApiKeyLedgers() {
+  function isLegacyPreloadMainProcess() {
+    return typeof window !== 'undefined' &&
+      typeof window.contextMeterAPI?.getTokenHistory === 'function' &&
+      !hasMainProcessLedgerAuthority();
+  }
+
+  function persistLocalFallbackLedgers() {
     try {
       if (typeof localStorage !== 'undefined') {
         localStorage.setItem(APIKEY_LEDGER_STORAGE_KEY, JSON.stringify(apiKeyLedgerStore));
       }
     } catch {}
-    try {
-      if (typeof window !== 'undefined' && typeof window.contextMeterAPI?.saveApiKeyLedgers === 'function') {
-        void window.contextMeterAPI.saveApiKeyLedgers(apiKeyLedgerStore);
-      }
-    } catch {}
+    if (isLegacyPreloadMainProcess() && typeof window.contextMeterAPI?.saveApiKeyLedgers === 'function') {
+      try { void window.contextMeterAPI.saveApiKeyLedgers(apiKeyLedgerStore); } catch {}
+    }
   }
 
   const quotaHostState = {
@@ -3947,115 +4096,178 @@
     busy: false,
     lastSyncAt: 0,
     apiKeyStatus: null,
+    runningSlot: null,
     quotaSummary: null,
     userTier: null,
     error: ''
   };
-  const routePollBaselineCost = new Map();
+  const vaultState = {
+    loaded: false,
+    busy: false,
+    relaunching: false,
+    encryptionAvailable: false,
+    selectedVaultId: '',
+    readError: '',
+    items: [],
+    pendingDeleteId: '',
+    pendingDeleteTimer: null,
+    statusText: '',
+    statusTone: ''
+  };
   let formBoundSlotId = '';
   let lastQuotaPillWideText = '';
   let lastQuotaPillCompactText = '';
 
-  function getCurrentLiveSessionStandardCostUSD() {
-    if (!state.route || state.sessionSteps.size === 0 || typeof calculateSessionCost !== 'function') {
-      return 0;
-    }
-    const turns = Array.from(state.sessionSteps.values());
-    const res = calculateSessionCost(turns, {
-      pricingMode: 'standard',
-      cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
-    });
-    return Math.max(0, Number(res?.totalCostUSD) || 0);
-  }
-
-  function markLiveSessionSyncedToDisk() {
-    if (state.route) {
-      routePollBaselineCost.set(state.route, getCurrentLiveSessionStandardCostUSD());
-    }
-  }
-
-  function getUnarchivedLiveDeltaUSD() {
-    if (!state.route || state.sessionSteps.size === 0) return 0;
-    const curLive = getCurrentLiveSessionStandardCostUSD();
-    const rollups = ANTIGRAVITY_TOKEN_DATA.sessionRollups;
-    const isChildSession = Boolean(ANTIGRAVITY_TOKEN_DATA.childToRoot?.[state.route]);
-    if (rollups && typeof rollups === 'object' && !isChildSession) {
-      const archivedOwnRetail = Math.max(0, Number(rollups[state.route]?.ownRetailCostUSD) || 0);
-      return Math.max(0, curLive - archivedOwnRetail);
-    }
-    const baseLive = routePollBaselineCost.has(state.route)
-      ? (Number(routePollBaselineCost.get(state.route)) || 0)
-      : 0;
-    return Math.max(0, curLive - baseLive);
-  }
-
-  function getEffectiveStandardCostSinceDate(sinceDate) {
-    const diskCost = typeof computeStandardCostSinceDate === 'function'
-      ? computeStandardCostSinceDate(ANTIGRAVITY_TOKEN_DATA.dailyMap, sinceDate, {
-          cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
-        })
-      : 0;
-    return diskCost + getUnarchivedLiveDeltaUSD();
-  }
-
   function getActiveApiKeySlot() {
+    if (quotaHostState.runningSlot && quotaHostState.runningSlot.active && quotaHostState.runningSlot.slotId) {
+      return {
+        slotId: quotaHostState.runningSlot.slotId,
+        suffix: quotaHostState.runningSlot.savedKeySuffix || '',
+        displayMask: quotaHostState.runningSlot.displayMask || (quotaHostState.runningSlot.savedKeySuffix ? `•••${quotaHostState.runningSlot.savedKeySuffix}` : '当前 Key')
+      };
+    }
     if (typeof resolveApiKeySlotId === 'function') {
       return resolveApiKeySlotId(quotaHostState.apiKeyStatus);
     }
     return { slotId: 'default', suffix: '', displayMask: '当前 Key' };
   }
 
-  function reconcileActiveApiKeySpend() {
-    if (!quotaHostState.loaded || quotaHostState.apiKeyStatus?.statusUnknown) return;
-    if (!quotaHostState.apiKeyStatus?.active) {
-      if (apiKeyLedgerStore.lastActiveMode !== 'subscription') {
-        apiKeyLedgerStore.lastActiveMode = 'subscription';
-        persistApiKeyLedgers();
-      }
-      return;
+  function getRunningApiKeyStatusForFallback() {
+    const ak = quotaHostState.apiKeyStatus;
+    if (!ak || ak.statusUnknown) return ak;
+    if (quotaHostState.runningSlot) {
+      return {
+        ...ak,
+        active: Boolean(quotaHostState.runningSlot.active),
+        savedKeyLength: quotaHostState.runningSlot.savedKeyLength || 0,
+        savedKeySuffix: quotaHostState.runningSlot.savedKeySuffix || ''
+      };
     }
-    if (!hasConfirmedTokenHistory) return;
+    return ak;
+  }
 
+  function collectCurrentSessionBaselineTurnKeys() {
+    if (!state.route || state.sessionSteps.size === 0) return [];
+    const todayStr = formatLocalYmd(new Date());
+    const keys = [];
+    for (const step of state.sessionSteps.values()) {
+      if (!step) continue;
+      if (step.dateKey && step.dateKey < todayStr) continue;
+      const rid = String(step.rid || '').trim();
+      if (rid) keys.push(`${state.route}:${rid}`);
+    }
+    return keys;
+  }
+
+  function buildLocalLiveTurns(convId, rows) {
+    if (!convId || !Array.isArray(rows) || rows.length === 0) return [];
+    if (typeof calculateTurnCost !== 'function') return [];
+    const todayStr = formatLocalYmd(new Date());
+    const configs = ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs || [];
+    const out = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || !r.rid || !r.rawModel) continue;
+      if (typeof isGeminiApiKeyModel === 'function' && !isGeminiApiKeyModel(r.rawModel, configs)) continue;
+      const dk = /^\d{4}-\d{2}-\d{2}$/.test(String(r.dateKey || '')) ? String(r.dateKey) : todayStr;
+      const calc = calculateTurnCost(
+        { rawModel: r.rawModel, input: r.input, cache: r.cache, output: r.output, dateKey: dk },
+        { pricingMode: 'actual', cascadeModelConfigs: configs }
+      );
+      if (calc.costUSD >= 0) out.push([`${convId}:${r.rid}`, dk, calc.costUSD]);
+    }
+    return out;
+  }
+
+  function reconcileLegacyHotUpdateHistorySpend(runningAk) {
+    // Hot-update compatibility: renderer updated before Electron restart while main process still runs old preload without v3 ledger IPC.
+    // Uses its own Gemini-only cursor fields so it never compares Gemini-only actual spend against an old all-model standard cursorCostUSD.
+    if (!runningAk || runningAk.statusUnknown || !runningAk.active || !hasConfirmedTokenHistory) return false;
+    if (typeof computeGeminiActualCostSinceDate !== 'function') return false;
     const slot = getActiveApiKeySlot();
     const modeTag = `apikey:${slot.slotId}`;
     const entry = apiKeyLedgerStore.slots[slot.slotId];
+    if (!entry || entry.anchorBalanceUSD == null || !Number.isFinite(Number(entry.anchorBalanceUSD))) return false;
     const todayStr = formatLocalYmd(new Date());
+    const since = entry.legacyGeminiCursorDate || entry.windowStartDate || entry.anchorDate || todayStr;
+    const diskGeminiCost = Number(computeGeminiActualCostSinceDate(ANTIGRAVITY_TOKEN_DATA.dailyMap, since, {
+      cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
+    }).toFixed(6));
     let mutated = false;
-
-    if (entry && entry.anchorBalanceUSD != null && Number.isFinite(Number(entry.anchorBalanceUSD))) {
-      if (entry.pendingBaseline) {
-        entry.cursorDate = entry.cursorDate || todayStr;
-        entry.cursorCostUSD = Number(getEffectiveStandardCostSinceDate(entry.cursorDate).toFixed(6));
-        entry.pendingBaseline = false;
-        mutated = true;
-      } else if (apiKeyLedgerStore.lastActiveMode && apiKeyLedgerStore.lastActiveMode !== modeTag) {
-        // 从订阅模式或其他 Key 切回本 Key：重锚游标水位，不把中间其他模式产生的消耗算到本 Key 头上
-        entry.cursorDate = todayStr;
-        entry.cursorCostUSD = Number(getEffectiveStandardCostSinceDate(todayStr).toFixed(6));
-        mutated = true;
-      } else {
-        const since = entry.cursorDate || entry.anchorDate || todayStr;
-        const nowCost = getEffectiveStandardCostSinceDate(since);
-        const prevCursor = Math.max(0, Number(entry.cursorCostUSD) || 0);
-        if (typeof entry.spentUSD !== 'number' || !Number.isFinite(entry.spentUSD)) {
-          const base = Math.max(0, Number(entry.baselineCostUSD) || 0);
-          entry.spentUSD = Number(Math.max(0, nowCost - base).toFixed(6));
-          entry.cursorDate = since;
-          entry.cursorCostUSD = Number(nowCost.toFixed(6));
-          mutated = true;
-        } else if (nowCost > prevCursor + 1e-6) {
-          entry.spentUSD = Number((entry.spentUSD + (nowCost - prevCursor)).toFixed(6));
-          entry.cursorCostUSD = Number(nowCost.toFixed(6));
-          mutated = true;
-        }
-      }
+    if (entry.pendingBaseline || (apiKeyLedgerStore.lastActiveMode && apiKeyLedgerStore.lastActiveMode !== modeTag)) {
+      entry.legacyGeminiCursorDate = todayStr;
+      entry.legacyGeminiCursorCostUSD = Number(computeGeminiActualCostSinceDate(ANTIGRAVITY_TOKEN_DATA.dailyMap, todayStr, {
+        cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
+      }).toFixed(6));
+      entry.pendingBaseline = false;
+      apiKeyLedgerStore.lastActiveMode = modeTag;
+      mutated = true;
+    } else if (typeof entry.legacyGeminiCursorCostUSD !== 'number' || !Number.isFinite(entry.legacyGeminiCursorCostUSD)) {
+      entry.legacyGeminiCursorDate = since;
+      entry.legacyGeminiCursorCostUSD = diskGeminiCost;
+      mutated = true;
+    } else if (diskGeminiCost > entry.legacyGeminiCursorCostUSD + 1e-6) {
+      const baseSpent = Math.max(0, Number(entry.spentUSD) || 0);
+      entry.spentUSD = Number((baseSpent + (diskGeminiCost - entry.legacyGeminiCursorCostUSD)).toFixed(6));
+      entry.legacyGeminiCursorCostUSD = diskGeminiCost;
+      mutated = true;
     }
-
     if (apiKeyLedgerStore.lastActiveMode !== modeTag) {
       apiKeyLedgerStore.lastActiveMode = modeTag;
       mutated = true;
     }
-    if (mutated) persistApiKeyLedgers();
+    if (mutated) persistLocalFallbackLedgers();
+    return mutated;
+  }
+
+  function reconcileActiveApiKeySpend(liveTurns = []) {
+    if (hasMainProcessLedgerAuthority()) return;
+    if (!quotaHostState.loaded || quotaHostState.apiKeyStatus?.statusUnknown) return;
+    const runningAk = getRunningApiKeyStatusForFallback();
+    if (isLegacyPreloadMainProcess()) {
+      if (!runningAk?.active) {
+        if (apiKeyLedgerStore.lastActiveMode !== 'subscription') {
+          apiKeyLedgerStore.lastActiveMode = 'subscription';
+          persistLocalFallbackLedgers();
+        }
+        return;
+      }
+      reconcileLegacyHotUpdateHistorySpend(runningAk);
+      return;
+    }
+    if (typeof reconcileApiKeyLedgerStore !== 'function') return;
+    const todayStr = formatLocalYmd(new Date());
+    const res = reconcileApiKeyLedgerStore(apiKeyLedgerStore, {
+      apiKeyStatus: runningAk,
+      turns: [],
+      turnsReady: hasConfirmedTokenHistory && (!liveTurns || liveTurns.length === 0),
+      liveTurns: Array.isArray(liveTurns) ? liveTurns : [],
+      todayKey: todayStr
+    });
+    if (res.mutated) {
+      apiKeyLedgerStore = res.store;
+      persistLocalFallbackLedgers();
+    }
+  }
+
+  async function reportNewLiveApiKeyTurns(convId, rows) {
+    if (!convId || !Array.isArray(rows) || rows.length === 0) return;
+    if (!quotaHostState.apiKeyStatus?.active) return;
+    if (hasMainProcessLedgerAuthority() && typeof window.contextMeterAPI?.reportLiveGeminiTurns === 'function') {
+      try {
+        const res = await window.contextMeterAPI.reportLiveGeminiTurns(convId, rows);
+        if (res?.ok && res.store) {
+          adoptAuthoritativeLedgerStore(res.store);
+          renderQuotaCapsuleAndPanel(false);
+        }
+      } catch {}
+      return;
+    }
+    const liveTurns = buildLocalLiveTurns(convId, rows);
+    if (liveTurns.length > 0) {
+      reconcileActiveApiKeySpend(liveTurns);
+      renderQuotaCapsuleAndPanel(false);
+    }
   }
 
   function populateApiKeyInputsFromActiveSlot() {
@@ -4087,27 +4299,44 @@
     const warnThresholdUSD = (cleanWarnStr !== '' && Number.isFinite(Number(cleanWarnStr)))
       ? Math.max(0, Number(Number(cleanWarnStr).toFixed(2)))
       : 15;
-    const todayStr = formatLocalYmd(new Date());
-    const ready = hasConfirmedTokenHistory;
-    const cursorCostUSD = ready ? Number(getEffectiveStandardCostSinceDate(todayStr).toFixed(6)) : 0;
-    apiKeyLedgerStore.slots[slot.slotId] = {
-      anchorBalanceUSD,
-      warnThresholdUSD,
-      spentUSD: 0,
-      cursorDate: todayStr,
-      cursorCostUSD,
-      pendingBaseline: !ready,
-      anchorDate: todayStr,
-      anchorAt: Date.now(),
-      hidden: false
-    };
-    if (quotaHostState.apiKeyStatus?.active) {
-      apiKeyLedgerStore.lastActiveMode = `apikey:${slot.slotId}`;
+    const extraBaselineTurnKeys = collectCurrentSessionBaselineTurnKeys();
+
+    if (hasMainProcessLedgerAuthority()) {
+      void (async () => {
+        try {
+          const res = await window.contextMeterAPI.anchorApiKeyLedger({
+            slotId: slot.slotId,
+            anchorBalanceUSD,
+            warnThresholdUSD,
+            extraBaselineTurnKeys
+          });
+          if (res?.ok && res.store) {
+            adoptAuthoritativeLedgerStore(res.store);
+            populateApiKeyInputsFromActiveSlot();
+            renderQuotaCapsuleAndPanel(true);
+          }
+        } catch {}
+      })();
+      return true;
     }
-    persistApiKeyLedgers();
+
+    const todayStr = formatLocalYmd(new Date());
+    if (typeof anchorApiKeyLedgerSlot === 'function') {
+      const res = anchorApiKeyLedgerSlot(apiKeyLedgerStore, {
+        slotId: slot.slotId,
+        anchorBalanceUSD,
+        warnThresholdUSD,
+        turns: [],
+        turnsReady: true,
+        extraBaselineTurnKeys,
+        isActiveSlot: Boolean(quotaHostState.apiKeyStatus?.active),
+        todayKey: todayStr
+      });
+      if (res.mutated) apiKeyLedgerStore = res.store;
+    }
+    persistLocalFallbackLedgers();
     populateApiKeyInputsFromActiveSlot();
     renderQuotaCapsuleAndPanel(true);
-    if (!ready) void syncTokenHistoryFromHost(false);
     return true;
   }
 
@@ -4127,23 +4356,561 @@
 
   function clearActiveApiKeyAnchor() {
     const slot = getActiveApiKeySlot();
+    if (hasMainProcessLedgerAuthority() && typeof window.contextMeterAPI?.clearApiKeyLedger === 'function') {
+      void (async () => {
+        try {
+          const res = await window.contextMeterAPI.clearApiKeyLedger(slot.slotId);
+          if (res?.ok && res.store) {
+            adoptAuthoritativeLedgerStore(res.store);
+            populateApiKeyInputsFromActiveSlot();
+            renderQuotaCapsuleAndPanel(true);
+          }
+        } catch {}
+      })();
+      return;
+    }
     const prevHidden = Boolean(apiKeyLedgerStore.slots[slot.slotId]?.hidden);
     if (prevHidden) {
       apiKeyLedgerStore.slots[slot.slotId] = { hidden: true };
     } else {
       delete apiKeyLedgerStore.slots[slot.slotId];
     }
-    persistApiKeyLedgers();
+    persistLocalFallbackLedgers();
     populateApiKeyInputsFromActiveSlot();
     renderQuotaCapsuleAndPanel(true);
   }
 
   function setActiveApiKeyHidden(hidden) {
     const slot = getActiveApiKeySlot();
+    if (hasMainProcessLedgerAuthority() && typeof window.contextMeterAPI?.setApiKeyLedgerHidden === 'function') {
+      void (async () => {
+        try {
+          const res = await window.contextMeterAPI.setApiKeyLedgerHidden(slot.slotId, Boolean(hidden));
+          if (res?.ok && res.store) {
+            adoptAuthoritativeLedgerStore(res.store);
+            renderQuotaCapsuleAndPanel(true);
+          }
+        } catch {}
+      })();
+      return;
+    }
     const cur = apiKeyLedgerStore.slots[slot.slotId] || {};
     apiKeyLedgerStore.slots[slot.slotId] = { ...cur, hidden: Boolean(hidden) };
-    persistApiKeyLedgers();
+    persistLocalFallbackLedgers();
     renderQuotaCapsuleAndPanel(true);
+  }
+
+  function setVaultFeedback(elId, msg, tone = '') {
+    const node = el(elId);
+    if (!node) return;
+    if (!msg) {
+      node.textContent = '';
+      node.hidden = true;
+      node.removeAttribute('data-tone');
+      return;
+    }
+    node.textContent = msg;
+    node.hidden = false;
+    if (tone) node.setAttribute('data-tone', tone);
+    else node.removeAttribute('data-tone');
+  }
+
+  function resetVaultAddForm(hideForm = false) {
+    const kIn = el('kv-input-key');
+    const lIn = el('kv-input-label');
+    const bIn = el('kv-input-balance');
+    if (kIn) kIn.value = '';
+    if (lIn) lIn.value = '';
+    if (bIn) bIn.value = '';
+    setVaultFeedback('kv-add-msg', '');
+    if (hideForm) {
+      const form = el('kv-add-form');
+      if (form) form.hidden = true;
+      const toggleBtn = el('kv-toggle-add-btn');
+      if (toggleBtn) toggleBtn.textContent = '+ 添加 Key';
+    }
+  }
+
+  function toggleVaultAddForm() {
+    const form = el('kv-add-form');
+    const toggleBtn = el('kv-toggle-add-btn');
+    if (!form) return;
+    const willOpen = form.hidden;
+    if (willOpen) {
+      form.hidden = false;
+      if (toggleBtn) toggleBtn.textContent = '收起';
+      setVaultFeedback('kv-add-msg', '');
+      setVaultFeedback('kv-status-msg', '');
+      el('kv-input-key')?.focus?.();
+    } else {
+      resetVaultAddForm(true);
+    }
+  }
+
+  async function fillVaultKeyFromClipboard() {
+    if (vaultState.busy) return;
+    const kIn = el('kv-input-key');
+    kIn?.focus?.();
+    const readText = typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function'
+      ? () => navigator.clipboard.readText()
+      : null;
+    if (!readText) {
+      setVaultFeedback('kv-add-msg', '请按 Ctrl+V 直接粘贴 API Key 到输入框。', 'warn');
+      return;
+    }
+    try {
+      const txt = String(await readText() || '').trim();
+      if (!txt || txt.length < 12 || txt.length > 256 || /[\s\x00-\x1f\x7f]/.test(txt)) {
+        setVaultFeedback('kv-add-msg', '剪贴板里未检测到有效 API Key，请确认已复制或按 Ctrl+V 粘贴。', 'warn');
+        return;
+      }
+      if (kIn) kIn.value = txt;
+      setVaultFeedback('kv-add-msg', '已填入剪贴板内容，可补充备注或直接保存启用。', 'accent');
+    } catch {
+      setVaultFeedback('kv-add-msg', '剪贴板读取未授权，请按 Ctrl+V 直接粘贴到输入框。', 'warn');
+    }
+  }
+
+  function applyVaultStateSnapshot(vObj) {
+    if (!vObj || typeof vObj !== 'object') return;
+    vaultState.loaded = true;
+    if (typeof vObj.encryptionAvailable === 'boolean') vaultState.encryptionAvailable = vObj.encryptionAvailable;
+    if (typeof vObj.selectedVaultId === 'string') vaultState.selectedVaultId = vObj.selectedVaultId;
+    if (typeof vObj.readError === 'string') vaultState.readError = vObj.readError;
+    else if (Array.isArray(vObj.items)) vaultState.readError = '';
+    if (Array.isArray(vObj.items)) vaultState.items = vObj.items;
+  }
+
+  function applyVaultMutationResult(res) {
+    if (!res || typeof res !== 'object') return;
+    if (typeof res.encryptionAvailable === 'boolean' || Array.isArray(res.items) || typeof res.readError === 'string') {
+      applyVaultStateSnapshot(res);
+    }
+    if (res.runningSlot && typeof res.runningSlot === 'object') {
+      quotaHostState.runningSlot = res.runningSlot;
+    }
+    if (res.ledgerStore && typeof res.ledgerStore === 'object') {
+      adoptAuthoritativeLedgerStore(res.ledgerStore);
+    }
+    if (typeof res.quotaJson === 'string' && res.quotaJson) {
+      try {
+        const parsed = JSON.parse(res.quotaJson);
+        if (parsed) applyQuotaStatusPayload(parsed);
+        return;
+      } catch {}
+    }
+    renderQuotaCapsuleAndPanel(true);
+  }
+
+  async function submitVaultAddForm(activateNow) {
+    if (vaultState.busy) return;
+    if (typeof window === 'undefined' || typeof window.contextMeterAPI?.addApiKeyToVault !== 'function') return;
+    const rawKey = String(el('kv-input-key')?.value || '').trim();
+    const label = String(el('kv-input-label')?.value || '').trim();
+    const balEl = el('kv-input-balance');
+    const rawBal = String(balEl?.value || '').trim();
+    if (!rawKey) {
+      setVaultFeedback('kv-add-msg', '请先粘贴 API Key 或点击「剪贴板」填入。', 'warn');
+      return;
+    }
+    if (balEl?.validity?.badInput || (rawBal && !Number.isFinite(Number(rawBal)))) {
+      setVaultFeedback('kv-add-msg', '初始余额请输入有效数字，或留空。', 'warn');
+      return;
+    }
+    vaultState.busy = true;
+    renderChannelSwitcher();
+    setVaultFeedback('kv-add-msg', activateNow ? '正在加密保存并写入宿主配置…' : '正在加密保存…');
+    try {
+      const res = await window.contextMeterAPI.addApiKeyToVault({
+        apiKey: rawKey,
+        label,
+        initialBalanceUSD: rawBal ? Number(rawBal) : undefined,
+        activate: Boolean(activateNow)
+      });
+      if (!res?.ok) {
+        setVaultFeedback('kv-add-msg', res?.error || '保存失败', 'danger');
+        return;
+      }
+      resetVaultAddForm(true);
+      setVaultFeedback('kv-status-msg', activateNow ? '已加密保存并写入宿主，点击上方「立即重启」生效。' : '已加密存入本地 Key 库。', 'accent');
+      applyVaultMutationResult(res);
+    } catch (e) {
+      setVaultFeedback('kv-add-msg', e?.message || '保存失败', 'danger');
+    } finally {
+      vaultState.busy = false;
+      renderChannelSwitcher();
+    }
+  }
+
+  async function activateVaultKeyById(id) {
+    if (vaultState.busy || !id) return;
+    if (typeof window === 'undefined' || typeof window.contextMeterAPI?.activateVaultApiKey !== 'function') return;
+    vaultState.busy = true;
+    setVaultFeedback('kv-status-msg', '正在切换至选定 API Key…');
+    renderChannelSwitcher();
+    try {
+      const res = await window.contextMeterAPI.activateVaultApiKey(id);
+      if (!res?.ok) {
+        setVaultFeedback('kv-status-msg', res?.error || '切换失败', 'danger');
+        return;
+      }
+      setVaultFeedback('kv-status-msg', '');
+      applyVaultMutationResult(res);
+    } catch (e) {
+      setVaultFeedback('kv-status-msg', e?.message || '切换失败', 'danger');
+    } finally {
+      vaultState.busy = false;
+      renderChannelSwitcher();
+    }
+  }
+
+  async function switchChannelToSubscription() {
+    if (vaultState.busy) return;
+    if (typeof window === 'undefined' || typeof window.contextMeterAPI?.switchToSubscription !== 'function') return;
+    vaultState.busy = true;
+    setVaultFeedback('kv-status-msg', '正在切回账号订阅（本地加密 Key 保留不删）…');
+    renderChannelSwitcher();
+    try {
+      const res = await window.contextMeterAPI.switchToSubscription();
+      if (!res?.ok) {
+        setVaultFeedback('kv-status-msg', res?.error || '切回订阅失败', 'danger');
+        return;
+      }
+      setVaultFeedback('kv-status-msg', '');
+      applyVaultMutationResult(res);
+    } catch (e) {
+      setVaultFeedback('kv-status-msg', e?.message || '切回订阅失败', 'danger');
+    } finally {
+      vaultState.busy = false;
+      renderChannelSwitcher();
+    }
+  }
+
+  async function removeVaultKeyById(id) {
+    if (vaultState.busy || !id) return;
+    if (vaultState.pendingDeleteId !== id) {
+      vaultState.pendingDeleteId = id;
+      if (vaultState.pendingDeleteTimer) clearTimeout(vaultState.pendingDeleteTimer);
+      vaultState.pendingDeleteTimer = setTimeout(() => {
+        vaultState.pendingDeleteId = '';
+        renderChannelSwitcher();
+      }, 3000);
+      renderChannelSwitcher();
+      return;
+    }
+    vaultState.pendingDeleteId = '';
+    if (vaultState.pendingDeleteTimer) {
+      clearTimeout(vaultState.pendingDeleteTimer);
+      vaultState.pendingDeleteTimer = null;
+    }
+    if (typeof window === 'undefined' || typeof window.contextMeterAPI?.removeApiKeyFromVault !== 'function') return;
+    vaultState.busy = true;
+    renderChannelSwitcher();
+    try {
+      const res = await window.contextMeterAPI.removeApiKeyFromVault(id);
+      if (!res?.ok) {
+        setVaultFeedback('kv-status-msg', res?.error || '移除失败', 'danger');
+        return;
+      }
+      setVaultFeedback('kv-status-msg', '已从本地加密库移除（不影响宿主当前运行状态）。');
+      applyVaultMutationResult(res);
+    } catch (e) {
+      setVaultFeedback('kv-status-msg', e?.message || '移除失败', 'danger');
+    } finally {
+      vaultState.busy = false;
+      renderChannelSwitcher();
+    }
+  }
+
+  async function triggerHostRelaunch() {
+    if (vaultState.relaunching) return;
+    if (typeof window === 'undefined' || typeof window.contextMeterAPI?.relaunchApp !== 'function') return;
+    vaultState.relaunching = true;
+    const btn = el('ak-relaunch-btn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '重启中…';
+    }
+    try {
+      await window.contextMeterAPI.relaunchApp();
+    } catch (e) {
+      vaultState.relaunching = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '立即重启';
+      }
+      setVaultFeedback('kv-status-msg', e?.message || '触发重启失败，请手动重启 Antigravity。', 'danger');
+    }
+  }
+
+  function matchVaultItemWithStatus(item, akStatus) {
+    if (!item || !akStatus || !akStatus.hasSavedKey) return false;
+    const hostLen = Math.max(0, Number(akStatus.savedKeyLength) || 0);
+    const hostSuffix = typeof akStatus.savedKeySuffix === 'string' ? akStatus.savedKeySuffix.trim() : '';
+    if (hostLen > 0 && item.keyLength > 0 && item.keyLength !== hostLen) return false;
+    if (hostSuffix && item.tail4) {
+      return item.tail4.endsWith(hostSuffix) || hostSuffix.endsWith(item.tail4);
+    }
+    return false;
+  }
+
+  function resolveUniqueVaultMatchId(items, akStatus, selectedId = '') {
+    if (!Array.isArray(items) || items.length === 0 || !akStatus || !akStatus.hasSavedKey) {
+      return { id: '', ambiguous: false };
+    }
+    const matches = items.filter(it => matchVaultItemWithStatus(it, akStatus));
+    if (matches.length === 0) return { id: '', ambiguous: false };
+    if (selectedId) {
+      const exact = matches.find(it => it.id === selectedId);
+      if (exact) return { id: exact.id, ambiguous: false };
+    }
+    if (matches.length === 1) return { id: matches[0].id, ambiguous: false };
+    return { id: '', ambiguous: true };
+  }
+
+  function findLedgerEntryForVaultItem(item) {
+    if (!item || !apiKeyLedgerStore?.slots) return null;
+    if (apiKeyLedgerStore.slots[item.id]) {
+      return apiKeyLedgerStore.slots[item.id];
+    }
+    if (item.hostSlotId && apiKeyLedgerStore.slots[item.hostSlotId]) {
+      const dupHostSlot = (vaultState.items || []).filter(other => other && other.hostSlotId === item.hostSlotId).length > 1;
+      if (!dupHostSlot) return apiKeyLedgerStore.slots[item.hostSlotId];
+    }
+    if (item.keyLength > 0 && item.tail4) {
+      for (const [slotKey, val] of Object.entries(apiKeyLedgerStore.slots)) {
+        const m = slotKey.match(/^(\d+):([a-zA-Z0-9_-]+)$/);
+        if (m && Number(m[1]) === item.keyLength && item.tail4.endsWith(m[2])) {
+          const dupSuffix = (vaultState.items || []).filter(other =>
+            other && other.keyLength === Number(m[1]) && other.tail4 && other.tail4.endsWith(m[2])
+          ).length > 1;
+          if (!dupSuffix) return val;
+        }
+      }
+    }
+    return null;
+  }
+
+  function canUseChannelSwitcher() {
+    const hasVaultApi = typeof window !== 'undefined' && typeof window.contextMeterAPI?.addApiKeyToVault === 'function';
+    const hostSupported = quotaHostState.apiKeyStatus?.supported === true;
+    return Boolean(hostSupported && (hasVaultApi || vaultState.loaded));
+  }
+
+  function renderPendingRestartBanner() {
+    const ak = quotaHostState.apiKeyStatus;
+    const pendingDot = el('quota-pending-dot');
+    const banner = el('ak-restart-banner');
+    const msgEl = el('ak-restart-msg');
+    const btn = el('ak-relaunch-btn');
+    const hasRestart = Boolean(ak && ak.restartMessage);
+    if (pendingDot) pendingDot.hidden = !hasRestart;
+    if (!banner) return;
+    banner.hidden = !hasRestart;
+    if (!hasRestart) return;
+    if (msgEl) {
+      if (ak.hasSavedKey && !ak.active) {
+        const mask = ak.savedKeySuffix ? `•••${ak.savedKeySuffix}` : 'API Key';
+        msgEl.textContent = `已切至 ${mask}，重启后生效`;
+      } else if (!ak.hasSavedKey && ak.active) {
+        msgEl.textContent = '已切回账号订阅，重启后生效';
+      } else if (ak.hasSavedKey && ak.active) {
+        const mask = ak.savedKeySuffix ? `•••${ak.savedKeySuffix}` : '新 Key';
+        msgEl.textContent = `已更新为 ${mask}，重启后生效`;
+      } else {
+        msgEl.textContent = ak.restartMessage || '通道已变更，重启后生效';
+      }
+    }
+    if (btn) {
+      const canRelaunch = typeof window !== 'undefined' && typeof window.contextMeterAPI?.relaunchApp === 'function';
+      btn.hidden = !canRelaunch;
+      btn.disabled = vaultState.relaunching;
+      btn.textContent = vaultState.relaunching ? '重启中…' : '立即重启';
+    }
+  }
+
+  function renderChannelSwitcher() {
+    const sec = el('quota-channel-sec');
+    if (!sec) return;
+    const show = canUseChannelSwitcher();
+    sec.hidden = !show;
+    if (!show) return;
+
+    const ak = quotaHostState.apiKeyStatus || {};
+    const isApiKeyActive = Boolean(ak.active);
+    const hasSavedKey = Boolean(ak.hasSavedKey);
+    const hasRestart = Boolean(ak.restartMessage);
+    const items = Array.isArray(vaultState.items) ? vaultState.items : [];
+    const toggleAddBtn = el('kv-toggle-add-btn');
+    if (toggleAddBtn) {
+      toggleAddBtn.hidden = !vaultState.encryptionAvailable || Boolean(vaultState.readError);
+    }
+
+    const listEl = el('kv-list');
+    if (!listEl) return;
+    listEl.replaceChildren();
+
+    const savedMatch = resolveUniqueVaultMatchId(items, ak, vaultState.selectedVaultId);
+    const runningAkForMatch = quotaHostState.runningSlot?.active
+      ? { hasSavedKey: true, savedKeyLength: quotaHostState.runningSlot.savedKeyLength || 0, savedKeySuffix: quotaHostState.runningSlot.savedKeySuffix || '' }
+      : (isApiKeyActive && !hasRestart ? ak : null);
+    const runningMatch = runningAkForMatch
+      ? resolveUniqueVaultMatchId(items, runningAkForMatch, !hasRestart ? vaultState.selectedVaultId : '')
+      : { id: '', ambiguous: false };
+
+    const shouldRenderRows = items.length > 0 || isApiKeyActive || hasSavedKey;
+    if (shouldRenderRows) {
+      const subRow = document.createElement('div');
+      subRow.className = 'kv-row';
+      subRow.setAttribute('data-active', String(!isApiKeyActive));
+      const subMain = document.createElement('div');
+      subMain.className = 'kv-row-main';
+      const subName = document.createElement('span');
+      subName.className = 'kv-row-name';
+      subName.textContent = '账号订阅';
+      subMain.appendChild(subName);
+      const tierName = quotaHostState.userTier?.name || ANTIGRAVITY_TOKEN_DATA.userTier?.name || '';
+      if (tierName) {
+        const subMask = document.createElement('span');
+        subMask.className = 'kv-row-mask';
+        subMask.textContent = tierName;
+        subMain.appendChild(subMask);
+      }
+      const subOps = document.createElement('div');
+      subOps.className = 'kv-row-ops';
+      if (!isApiKeyActive && !hasSavedKey) {
+        const tag = document.createElement('span');
+        tag.className = 'kv-tag';
+        tag.setAttribute('data-tone', 'accent');
+        tag.textContent = '当前使用';
+        subOps.appendChild(tag);
+      } else if (isApiKeyActive && !hasSavedKey) {
+        const tag = document.createElement('span');
+        tag.className = 'kv-tag';
+        tag.setAttribute('data-tone', 'warn');
+        tag.textContent = '待重启';
+        subOps.appendChild(tag);
+      } else {
+        const btn = document.createElement('button');
+        btn.className = 'kv-mini-btn';
+        btn.type = 'button';
+        btn.disabled = vaultState.busy;
+        btn.textContent = '切回订阅';
+        btn.addEventListener('click', () => { void switchChannelToSubscription(); });
+        subOps.appendChild(btn);
+      }
+      subRow.appendChild(subMain);
+      subRow.appendChild(subOps);
+      listEl.appendChild(subRow);
+
+      for (const item of items) {
+        const isMatchedRunning = Boolean(isApiKeyActive && runningMatch.id && runningMatch.id === item.id);
+        const isMatchedSaved = Boolean(hasSavedKey && savedMatch.id && savedMatch.id === item.id);
+        const isCurrentRunning = isMatchedRunning && !hasRestart;
+        const isQueuedTarget = isMatchedSaved && (!isApiKeyActive || hasRestart);
+
+        const row = document.createElement('div');
+        row.className = 'kv-row';
+        row.setAttribute('data-active', String(isCurrentRunning || isMatchedRunning));
+
+        const main = document.createElement('div');
+        main.className = 'kv-row-main';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'kv-row-name';
+        nameEl.textContent = item.label || 'API Key';
+        const maskEl = document.createElement('span');
+        maskEl.className = 'kv-row-mask';
+        maskEl.textContent = item.displayMask || (item.tail4 ? `•••${item.tail4}` : 'Key');
+        main.appendChild(nameEl);
+        main.appendChild(maskEl);
+
+        const ledgerEntry = findLedgerEntryForVaultItem(item);
+        if (ledgerEntry && typeof evaluateApiKeyBalance === 'function') {
+          const ev = evaluateApiKeyBalance(ledgerEntry);
+          if (ev.configured) {
+            const balEl = document.createElement('span');
+            balEl.className = 'kv-row-bal';
+            balEl.setAttribute('data-tone', ev.tone || 'normal');
+            balEl.textContent = ev.pillText;
+            main.appendChild(balEl);
+          }
+        }
+
+        const ops = document.createElement('div');
+        ops.className = 'kv-row-ops';
+        if (isCurrentRunning) {
+          const tag = document.createElement('span');
+          tag.className = 'kv-tag';
+          tag.setAttribute('data-tone', 'accent');
+          tag.textContent = '当前使用';
+          ops.appendChild(tag);
+        } else if (isQueuedTarget) {
+          const tag = document.createElement('span');
+          tag.className = 'kv-tag';
+          tag.setAttribute('data-tone', 'warn');
+          tag.textContent = '待重启';
+          ops.appendChild(tag);
+        } else {
+          const useBtn = document.createElement('button');
+          useBtn.className = 'kv-mini-btn';
+          useBtn.type = 'button';
+          useBtn.disabled = vaultState.busy;
+          useBtn.textContent = isMatchedRunning ? '保留当前' : '启用';
+          useBtn.addEventListener('click', () => { void activateVaultKeyById(item.id); });
+          ops.appendChild(useBtn);
+        }
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'kv-del-btn';
+        delBtn.type = 'button';
+        delBtn.disabled = vaultState.busy;
+        const isConfirm = vaultState.pendingDeleteId === item.id;
+        if (isConfirm) delBtn.setAttribute('data-confirm', 'true');
+        delBtn.title = isConfirm ? '再次点击确认从本地加密库移除' : '从本地加密库移除此 Key';
+        delBtn.textContent = isConfirm ? '删?' : '×';
+        delBtn.addEventListener('click', () => { void removeVaultKeyById(item.id); });
+        ops.appendChild(delBtn);
+
+        row.appendChild(main);
+        row.appendChild(ops);
+        listEl.appendChild(row);
+      }
+
+      if (hasSavedKey && !savedMatch.id) {
+        const uRow = document.createElement('div');
+        uRow.className = 'kv-row';
+        uRow.setAttribute('data-active', String(isApiKeyActive));
+        const uMain = document.createElement('div');
+        uMain.className = 'kv-row-main';
+        const uName = document.createElement('span');
+        uName.className = 'kv-row-name';
+        uName.textContent = savedMatch.ambiguous ? '宿主当前配置（同尾号待确认）' : '宿主已存 Key';
+        const uMask = document.createElement('span');
+        uMask.className = 'kv-row-mask';
+        uMask.textContent = ak.savedKeySuffix ? `•••${ak.savedKeySuffix}` : '未托管';
+        uMain.appendChild(uName);
+        uMain.appendChild(uMask);
+        const uOps = document.createElement('div');
+        uOps.className = 'kv-row-ops';
+        const uTag = document.createElement('span');
+        uTag.className = 'kv-tag';
+        if (isApiKeyActive && !hasRestart) uTag.setAttribute('data-tone', 'accent');
+        else if (hasRestart) uTag.setAttribute('data-tone', 'warn');
+        uTag.textContent = savedMatch.ambiguous
+          ? (hasRestart ? '待重启' : '当前使用')
+          : (isApiKeyActive ? (hasRestart ? '待重启' : '当前 · 未托管') : '待重启 · 未托管');
+        uOps.appendChild(uTag);
+        uRow.appendChild(uMain);
+        uRow.appendChild(uOps);
+        listEl.appendChild(uRow);
+      }
+    }
+
+    if (vaultState.readError) {
+      setVaultFeedback('kv-status-msg', vaultState.readError, 'danger');
+    } else if (!vaultState.encryptionAvailable && vaultState.loaded) {
+      setVaultFeedback('kv-status-msg', '当前环境不支持受保护的系统级加密存储，已禁用本地 Key 托管。');
+    }
   }
 
   function syncQuotaBadgeText() {
@@ -4217,6 +4984,7 @@
       }
 
       tipEl?.setAttribute('data-quota-tone', evalRes.tone || 'normal');
+      const restartNote = quotaHostState.apiKeyStatus?.restartMessage ? ' · 通道已变更（待重启生效）' : '';
       if (evalRes.configured) {
         const anchorAtText = evalRes.anchorAt && typeof formatResetTimeZh === 'function'
           ? formatResetTimeZh(new Date(evalRes.anchorAt).toISOString())
@@ -4225,13 +4993,13 @@
         setTooltipContent('quota', {
           title: `API Key 余额锚点（${slot.displayMask}）`,
           pct: `预估剩余 ${evalRes.pillText}（${pctTag}校准后已扣 $${evalRes.spentUSD.toFixed(2)}）`,
-          detail: `基准 $${evalRes.anchorUSD.toFixed(2)}${anchorAtText ? `（${anchorAtText}）` : ''} · 预警线 $${evalRes.warnUSD.toFixed(2)}`
+          detail: `基准 $${evalRes.anchorUSD.toFixed(2)}${anchorAtText ? `（${anchorAtText}）` : ''} · 预警线 $${evalRes.warnUSD.toFixed(2)}${restartNote}`
         });
       } else {
         setTooltipContent('quota', {
           title: `API Key 模式（${slot.displayMask}）`,
-          pct: '点击设定基准余额或预算预警线',
-          detail: '按 Key 尾号自动分槽记忆，每轮按官方标准单价实时倒扣'
+          pct: '点击设定基准余额或切换计费通道',
+          detail: `按 Key 尾号独立分槽，仅计 Gemini 模型实付价实时倒扣${restartNote}`
         });
       }
 
@@ -4263,11 +5031,13 @@
           ? formatResetTimeZh(new Date(evalRes.anchorAt).toISOString())
           : evalRes.anchorDate;
         if (calibMeta) {
-          calibMeta.textContent = `校准于 ${tStr || '今日'} · 尾号 ${slot.displayMask} 独立账本（换 Key 自动切槽）`;
+          calibMeta.textContent = `校准于 ${tStr || '今日'} · 尾号 ${slot.displayMask}（按唯一轮次仅计 Gemini 实付价）`;
         }
       } else if (calibMeta) {
-        calibMeta.textContent = `当前激活 ${slot.displayMask} · 填入余额或预算上限后每轮按官方标准价实时倒扣；也可点击「顶栏隐藏」。`;
+        calibMeta.textContent = `当前激活 ${slot.displayMask} · 填入余额或预算上限后按唯一轮次仅计 Gemini 实付价倒扣；也可「顶栏隐藏」。`;
       }
+      renderPendingRestartBanner();
+      renderChannelSwitcher();
       return;
     }
 
@@ -4282,9 +5052,17 @@
       : { hasQuota: false, groups: [] };
 
     if (!normQuota.hasQuota) {
+      const canShowChannelEntry = canUseChannelSwitcher() && (
+        vaultState.encryptionAvailable ||
+        vaultState.items.length > 0 ||
+        Boolean(quotaHostState.apiKeyStatus?.restartMessage)
+      );
       badgeQuota.hidden = true;
       if (overQuotaBtn) overQuotaBtn.hidden = true;
-      if (panelOpenQuotaBtn) panelOpenQuotaBtn.hidden = true;
+      if (panelOpenQuotaBtn) {
+        panelOpenQuotaBtn.hidden = !canShowChannelEntry;
+        if (canShowChannelEntry) panelOpenQuotaBtn.textContent = '通道';
+      }
       if (!el('panel-quota')?.hidden) {
         if (pTitle) pTitle.textContent = '订阅配额水位';
         if (pPill) pPill.hidden = true;
@@ -4300,6 +5078,8 @@
           listEl.appendChild(emptyEl);
         }
       }
+      renderPendingRestartBanner();
+      renderChannelSwitcher();
       return;
     }
 
@@ -4333,11 +5113,12 @@
     const detailParts = ag.buckets
       .filter(b => b.countdownSpaced)
       .map(b => `${b.shortLabel || b.fullLabel}：${b.countdownSpaced} 后重置${b.resetTimeZh ? ` (${b.resetTimeZh.split(' ')[1] || b.resetTimeZh})` : ''}`);
+    const restartNote = quotaHostState.apiKeyStatus?.restartMessage ? ' · 已切至 API Key（待重启生效）' : '';
     tipEl?.setAttribute('data-quota-tone', normQuota.tone || 'normal');
     setTooltipContent('quota', {
       title: `${ag.displayName}${tierName ? ` · ${tierName}` : ''}`,
       pct: pctParts.join(' · ') + ' 剩余',
-      detail: detailParts.join(' · ')
+      detail: detailParts.join(' · ') + restartNote
     });
 
     if (pTitle) pTitle.textContent = '订阅配额水位';
@@ -4413,6 +5194,8 @@
         listEl.appendChild(gEl);
       }
     }
+    renderPendingRestartBanner();
+    renderChannelSwitcher();
   }
 
   function applyQuotaStatusPayload(payload) {
@@ -4420,16 +5203,30 @@
     quotaHostState.loaded = true;
     quotaHostState.lastSyncAt = Date.now();
     if (payload.ledgerStore && typeof payload.ledgerStore === 'object') {
-      const diskStore = normalizeLoadedLedgerStore(payload.ledgerStore);
-      if (Object.keys(diskStore.slots).length > 0 || diskStore.lastActiveMode) {
-        apiKeyLedgerStore = {
-          lastActiveMode: diskStore.lastActiveMode || apiKeyLedgerStore.lastActiveMode || '',
-          slots: { ...apiKeyLedgerStore.slots, ...diskStore.slots }
-        };
-      }
+      adoptAuthoritativeLedgerStore(payload.ledgerStore);
+    }
+    if (payload.vault && typeof payload.vault === 'object') {
+      applyVaultStateSnapshot(payload.vault);
+    }
+    if (payload.runningSlot && typeof payload.runningSlot === 'object') {
+      quotaHostState.runningSlot = payload.runningSlot;
     }
     if (payload.apiKeyStatus && typeof payload.apiKeyStatus === 'object' && !payload.apiKeyStatus.statusUnknown) {
       quotaHostState.apiKeyStatus = payload.apiKeyStatus;
+      if (!payload.runningSlot && !payload.apiKeyStatus.restartMessage) {
+        if (payload.apiKeyStatus.active) {
+          const s = typeof resolveApiKeySlotId === 'function' ? resolveApiKeySlotId(payload.apiKeyStatus) : { slotId: 'default', suffix: '', displayMask: '当前 Key' };
+          quotaHostState.runningSlot = {
+            active: true,
+            slotId: s.slotId,
+            savedKeyLength: Math.max(0, Number(payload.apiKeyStatus.savedKeyLength) || 0),
+            savedKeySuffix: String(payload.apiKeyStatus.savedKeySuffix || ''),
+            displayMask: s.displayMask
+          };
+        } else {
+          quotaHostState.runningSlot = { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' };
+        }
+      }
     }
     if ('quotaSummary' in payload && (!payload.stale || payload.quotaSummary != null)) {
       quotaHostState.quotaSummary = payload.quotaSummary;
@@ -4453,13 +5250,13 @@
       if (typeof window !== 'undefined' && typeof window.contextMeterAPI?.getQuotaStatus === 'function') {
         const res = await window.contextMeterAPI.getQuotaStatus(Boolean(force));
         if (res?.ledgerStore && typeof res.ledgerStore === 'object') {
-          const diskStore = normalizeLoadedLedgerStore(res.ledgerStore);
-          if (Object.keys(diskStore.slots).length > 0 || diskStore.lastActiveMode) {
-            apiKeyLedgerStore = {
-              lastActiveMode: diskStore.lastActiveMode || apiKeyLedgerStore.lastActiveMode || '',
-              slots: { ...apiKeyLedgerStore.slots, ...diskStore.slots }
-            };
-          }
+          adoptAuthoritativeLedgerStore(res.ledgerStore);
+        }
+        if (res?.vault && typeof res.vault === 'object') {
+          applyVaultStateSnapshot(res.vault);
+        }
+        if (res?.runningSlot && typeof res.runningSlot === 'object') {
+          quotaHostState.runningSlot = res.runningSlot;
         }
         if (res?.ok) {
           const data = typeof res.json === 'string' ? JSON.parse(res.json) : res.data;
@@ -4477,7 +5274,7 @@
           'Connect-Protocol-Version': '1',
           'x-codeium-csrf-token': csrf
         };
-        let apiKeyStatus = { active: false, hasSavedKey: false, supported: false, savedKeyLength: 0, savedKeySuffix: '' };
+        let apiKeyStatus = { active: false, hasSavedKey: false, supported: false, savedKeyLength: 0, savedKeySuffix: '', errorMessage: '', restartMessage: '' };
         try {
           const akResp = await fetch('/exa.language_server_pb.LanguageServerService/GetGeminiApiKeyStatus', {
             method: 'POST',
@@ -4492,7 +5289,9 @@
                 hasSavedKey: Boolean(akJson.hasSavedKey),
                 supported: akJson.supported !== false,
                 savedKeyLength: Math.max(0, Number(akJson.savedKeyLength) || 0),
-                savedKeySuffix: typeof akJson.savedKeySuffix === 'string' ? akJson.savedKeySuffix.trim() : ''
+                savedKeySuffix: typeof akJson.savedKeySuffix === 'string' ? akJson.savedKeySuffix.trim() : '',
+                errorMessage: typeof akJson.errorMessage === 'string' ? akJson.errorMessage : '',
+                restartMessage: typeof akJson.restartMessage === 'string' ? akJson.restartMessage : ''
               };
             }
           }
@@ -4649,6 +5448,9 @@
       }
       if (!appliedLive && hasIpc) {
         const res = await window.contextMeterAPI.getTokenHistory(Boolean(force));
+        if (res?.ledgerStore && typeof res.ledgerStore === 'object') {
+          adoptAuthoritativeLedgerStore(res.ledgerStore);
+        }
         const ipcData = res?.ok ? (typeof res.json === 'string' ? JSON.parse(res.json) : res.data) : null;
         if (ipcData) {
           const ipcHasRollups = Boolean(ipcData.sessionRollups && typeof ipcData.sessionRollups === 'object');
@@ -6010,6 +6812,7 @@
       const todayKey = formatLocalYmd(new Date());
       const byKey = state.scan?.session?.turnDateByKey || null;
       const seenKeys = new Set();
+      const newlyObservedLiveRows = [];
       for (let i = 0; i < rows.length; i++) {
         const cm = rows[i]?.chatModel;
         if (!cm) continue;
@@ -6021,6 +6824,8 @@
         const out = Math.max(0, Number(u.outputTokens) || 0);
         if (inp + cac + out <= 0) continue;
         const absIdx = offset + i;
+        const stepIndicesStr = Array.isArray(rows[i]?.stepIndices) ? rows[i].stepIndices.join(',') : '';
+        const canonicalRid = String(u.responseId || u.messageId || `idx:${absIdx}:${stepIndicesStr}`);
         const stepKey = String(u.responseId || u.messageId || `step:${absIdx}`);
         // responseModel 位于 chatModel 上（v2.31.2），usage 上的同名字段仅作兼容兜底
         const rawModel = String(cm.modelDisplayName || cm.responseModel || u.responseModel || u.model || cm.model || '');
@@ -6036,7 +6841,17 @@
         const prevEntry = state.sessionSteps.get(stepKey);
         const dateKey = explicitDate || (prevEntry?.explicitDate ? prevEntry.dateKey : todayKey);
         seenKeys.add(stepKey);
-        state.sessionSteps.set(stepKey, { absIdx, stepIdx0, rawModel, input: inp, cache: cac, output: out, dateKey, explicitDate: Boolean(explicitDate || prevEntry?.explicitDate) });
+        if (prevCount > 0 && absIdx >= prevCount) {
+          newlyObservedLiveRows.push({
+            rid: canonicalRid,
+            rawModel,
+            input: inp,
+            cache: cac,
+            output: out,
+            dateKey: dateKey || todayKey
+          });
+        }
+        state.sessionSteps.set(stepKey, { absIdx, stepIdx0, rid: canonicalRid, rawModel, input: inp, cache: cac, output: out, dateKey, explicitDate: Boolean(explicitDate || prevEntry?.explicitDate) });
       }
       // 回退 / 编辑早先轮次后：清除已不存在的轮次（索引越界或同一索引已被新响应替换）
       const visibleEnd = offset + rows.length;
@@ -6056,8 +6871,16 @@
         }
       }
       state.requestAt = Date.now(); state.requestError = '';
-      if (prevCount === 0 && id && hasConfirmedTokenHistory && !routePollBaselineCost.has(id)) {
-        routePollBaselineCost.set(id, getCurrentLiveSessionStandardCostUSD());
+      if (newlyObservedLiveRows.length > 0 && quotaHostState.apiKeyStatus?.active) {
+        void reportNewLiveApiKeyTurns(id, newlyObservedLiveRows);
+      } else if (
+        prevCount === 0 &&
+        state.count > 0 &&
+        quotaHostState.apiKeyStatus?.active &&
+        Date.now() - lastHistorySync > 4000
+      ) {
+        lastHistorySync = Date.now();
+        void syncTokenHistoryFromHost(false);
       }
       if (
         state.count > prevCount &&
@@ -6241,6 +7064,10 @@
       state.disposed = true;
       for (const controller of state.controllers) controller.abort();
       clearInterval(timer);
+      if (vaultState.pendingDeleteTimer) {
+        clearTimeout(vaultState.pendingDeleteTimer);
+        vaultState.pendingDeleteTimer = null;
+      }
       if (layoutRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(layoutRaf);
       syncHostStackingElevation(false);
       try { themeObserver?.disconnect(); } catch {}

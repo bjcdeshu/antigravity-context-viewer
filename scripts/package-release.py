@@ -23,6 +23,7 @@ COMMON_FILES = [
     "heal.js",
     "host-adapter.js",
     "auth-provider.js",
+    "apikey-vault.js",
     "runtime-check.js",
     "live-host.js",
     "local-api.js",

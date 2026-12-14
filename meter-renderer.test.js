@@ -2138,7 +2138,8 @@ test('v3.3.3: renderer mounts normally on Antigravity v2.40+ http://127.0.0.1 or
   };
 
   const httpLocal = createProbeSandbox('http:', '127.0.0.1');
-  assert.equal(httpLocal.__AGContextMeter?.version, '3.3.3');
+  const pkgVersion = JSON.parse(fs.readFileSync(require('node:path').join(__dirname, 'package.json'), 'utf8')).version;
+  assert.equal(httpLocal.__AGContextMeter?.version, pkgVersion);
   httpLocal.__AGContextMeter.dispose();
 
   const remoteHost = createProbeSandbox('http:', 'example.com');
@@ -2146,6 +2147,173 @@ test('v3.3.3: renderer mounts normally on Antigravity v2.40+ http://127.0.0.1 or
 
   const fileProto = createProbeSandbox('file:', '127.0.0.1');
   assert.equal(fileProto.__AGContextMeter, undefined);
+});
+
+test('v3.4.0: restrained channel switcher hides when unsupported, supports clipboard add/activate/switch-subscription/2-step delete, clears key input on close, and invokes relaunch only on manual click', async () => {
+  const h = harness();
+  const api = h.sandbox.__AGContextMeter;
+  const calls = [];
+  let relaunchCount = 0;
+  let storedItems = [];
+  let hostKeyStatus = { active: false, hasSavedKey: false, supported: false, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' };
+  let currentRunningSlot = { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' };
+  let currentLedgerSlots = {};
+  const sampleQuota = {
+    groups: [{
+      displayName: 'Gemini Models',
+      buckets: [{ window: 'WEEKLY', remainingFraction: 0.55, resetTime: '2026-12-16T03:00:00Z' }]
+    }]
+  };
+
+  // Regression [P1-4]: preload must NOT expose readApiKeyClipboard; paste uses trusted user-gesture navigator.clipboard
+  const preloadSrc = fs.readFileSync(require('node:path').join(__dirname, 'meter-preload.js'), 'utf8');
+  assert.doesNotMatch(preloadSrc, /readApiKeyClipboard|read-clipboard/);
+  h.sandbox.navigator = {
+    clipboard: { readText: async () => 'AQ.' + 'Ab8RN6'.repeat(8) + '8g' }
+  };
+
+  h.sandbox.window.contextMeterAPI = {
+    scan: () => new Promise(() => {}),
+    getQuotaStatus: async () => ({
+      ok: true,
+      json: JSON.stringify({ apiKeyStatus: hostKeyStatus, quotaSummary: hostKeyStatus.active ? null : sampleQuota, userTier: { name: 'Google AI Ultra' } }),
+      ledgerStore: { lastActiveMode: currentRunningSlot.active ? 'apikey:' + currentRunningSlot.slotId : 'subscription', slots: currentLedgerSlots },
+      runningSlot: currentRunningSlot,
+      vault: { encryptionAvailable: true, selectedVaultId: storedItems[0]?.id || '', items: storedItems }
+    }),
+    anchorApiKeyLedger: async p => {
+      calls.push({ op: 'anchor', p });
+      return { ok: true, store: { lastActiveMode: 'apikey:' + p.slotId, slots: { [p.slotId]: { ledgerVersion: 3, summaryOnly: true, anchorBalanceUSD: p.anchorBalanceUSD, warnThresholdUSD: p.warnThresholdUSD || 15, spentUSD: 0, billedTurnCount: 0, hidden: false } } } };
+    },
+    reportLiveGeminiTurns: async (convId, rows) => {
+      calls.push({ op: 'live', convId, rows });
+      return { ok: true, store: { lastActiveMode: 'apikey:53:8g', slots: currentLedgerSlots } };
+    },
+    listApiKeyVault: async () => ({ ok: true, encryptionAvailable: true, items: storedItems }),
+    addApiKeyToVault: async payload => {
+      calls.push({ op: 'add', label: payload.label, activate: payload.activate, initialBalanceUSD: payload.initialBalanceUSD });
+      const item = { id: 'vk_0123456789ab', label: payload.label || 'GDP 赠金', keyLength: 53, tail4: 'k98g', hostSlotId: '53:8g', displayMask: '•••k98g' };
+      storedItems = [item];
+      if (payload.activate) {
+        hostKeyStatus = { active: false, hasSavedKey: true, supported: true, savedKeyLength: 53, savedKeySuffix: '8g', restartMessage: 'Restart Antigravity to use your API key.' };
+      }
+      currentLedgerSlots = { '53:8g': { ledgerVersion: 3, summaryOnly: true, anchorBalanceUSD: 75, warnThresholdUSD: 15, spentUSD: 0, billedTurnCount: 0, pendingBaseline: true, hidden: false } };
+      return {
+        ok: true,
+        item,
+        items: storedItems,
+        selectedVaultId: payload.activate ? item.id : '',
+        encryptionAvailable: true,
+        runningSlot: currentRunningSlot,
+        quotaJson: JSON.stringify({ apiKeyStatus: hostKeyStatus, quotaSummary: sampleQuota, userTier: { name: 'Google AI Ultra' } }),
+        ledgerStore: { lastActiveMode: 'subscription', slots: currentLedgerSlots }
+      };
+    },
+    activateVaultApiKey: async id => {
+      calls.push({ op: 'activate', id });
+      hostKeyStatus = { active: false, hasSavedKey: true, supported: true, savedKeyLength: 53, savedKeySuffix: '8g', restartMessage: 'Restart Antigravity.' };
+      return { ok: true, items: storedItems, selectedVaultId: id, encryptionAvailable: true, runningSlot: currentRunningSlot, quotaJson: JSON.stringify({ apiKeyStatus: hostKeyStatus, quotaSummary: sampleQuota }) };
+    },
+    switchToSubscription: async () => {
+      calls.push({ op: 'sub' });
+      hostKeyStatus = { active: true, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: 'Restart Antigravity to switch back.' };
+      return { ok: true, items: storedItems, selectedVaultId: '', encryptionAvailable: true, runningSlot: currentRunningSlot, quotaJson: JSON.stringify({ apiKeyStatus: hostKeyStatus, quotaSummary: null }), ledgerStore: { lastActiveMode: 'apikey:53:8g', slots: currentLedgerSlots } };
+    },
+    removeApiKeyFromVault: async id => {
+      calls.push({ op: 'remove', id });
+      storedItems = storedItems.filter(it => it.id !== id);
+      return { ok: true, items: storedItems, selectedVaultId: '', encryptionAvailable: true };
+    },
+    relaunchApp: async () => { relaunchCount++; }
+  };
+
+  // 1) Unsupported host -> channel switcher stays completely hidden
+  await api.syncQuotaStatusForTest(true);
+  await h.flush();
+  assert.equal(h.elements.get('quota-channel-sec').hidden, true);
+  assert.equal(h.elements.get('ak-restart-banner').hidden, true);
+  assert.equal(h.elements.get('quota-pending-dot').hidden, true);
+
+  // 2) Regression [P2-9]: Supported host with empty quota & 0 keys still exposes #panel-open-quota-btn for first-key setup
+  api.setQuotaStatusForTest({
+    apiKeyStatus: { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' },
+    quotaSummary: { groups: [] },
+    vault: { encryptionAvailable: true, items: [] }
+  });
+  assert.equal(h.elements.get('panel-open-quota-btn').hidden, false);
+
+  // 3) Supported local host -> channel switcher appears cleanly inside #panel-quota
+  hostKeyStatus = { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' };
+  await api.syncQuotaStatusForTest(true);
+  await h.flush();
+  assert.equal(h.elements.get('quota-channel-sec').hidden, false);
+  assert.equal(h.elements.get('kv-list').children.length, 0, 'Subscription mode with 0 keys shows only clean header + add button');
+
+  // Open panel & add form -> fill via user-gesture navigator.clipboard -> save & activate -> restart banner + pending dot appear (NO auto-relaunch!)
+  h.elements.get('badge-quota').click();
+  h.elements.get('kv-toggle-add-btn').click();
+  assert.equal(h.elements.get('kv-add-form').hidden, false);
+  h.elements.get('kv-paste-btn').click();
+  await h.flush();
+  assert.ok(h.elements.get('kv-input-key').value.length >= 40);
+  h.elements.get('kv-input-label').value = 'GDP 赠金';
+  h.elements.get('kv-input-balance').value = '75';
+  h.elements.get('kv-add-activate-btn').click();
+  await h.flush();
+
+  assert.equal(calls.some(c => c.op === 'add' && c.activate === true && c.initialBalanceUSD === 75), true);
+  assert.equal(relaunchCount, 0, 'Activating a key must NEVER auto-relaunch Antigravity');
+  assert.equal(h.elements.get('kv-input-key').value, '', 'Raw key input must be cleared immediately after save');
+  assert.equal(h.elements.get('ak-restart-banner').hidden, false);
+  assert.equal(h.elements.get('quota-pending-dot').hidden, false);
+  assert.equal(h.elements.get('kv-list').children.length, 2, 'Subscription row + 1 saved vault key row');
+
+  // 4) Regression [P1-1] & [P1-3]: Active Key A with recorded summaryOnly spend ($12.50 -> $62.50 left) keeps showing Key A ($62.50) even after queuing switch to Subscription!
+  currentRunningSlot = { active: true, slotId: '53:8g', savedKeyLength: 53, savedKeySuffix: '8g', displayMask: '•••8g' };
+  currentLedgerSlots = {
+    '53:8g': { ledgerVersion: 3, summaryOnly: true, anchorBalanceUSD: 75, warnThresholdUSD: 15, spentUSD: 12.5, billedTurnCount: 4, hidden: false }
+  };
+  hostKeyStatus = { active: true, hasSavedKey: true, supported: true, savedKeyLength: 53, savedKeySuffix: '8g', restartMessage: '' };
+  await api.syncQuotaStatusForTest(true);
+  await h.flush();
+  assert.equal(h.elements.get('quota-amount').textContent, '$62.50', 'IPC summaryOnly spend must be preserved, not recomputed to $0');
+
+  const subRowOps = h.elements.get('kv-list').children[0].children[1];
+  const subBtn = subRowOps.children[0];
+  assert.equal(subBtn.textContent, '切回订阅');
+  subBtn.click();
+  await h.flush();
+  assert.equal(calls.some(c => c.op === 'sub'), true);
+  assert.equal(h.elements.get('quota-amount').textContent, '$62.50', 'Pending switch back to subscription must keep showing running Key A balance until restart');
+  assert.equal(h.elements.get('kv-list').children.length, 2, 'Switching back to subscription must preserve saved vault key');
+
+  // 2-step delete confirmation on vault key row: 1st click arms '删?', 2nd click removes
+  const keyRowOps = h.elements.get('kv-list').children[1].children[1];
+  const delBtn1 = keyRowOps.children[keyRowOps.children.length - 1];
+  assert.equal(delBtn1.textContent, '×');
+  delBtn1.click();
+  assert.equal(calls.some(c => c.op === 'remove'), false, 'First click must only arm delete confirm');
+  const keyRowOps2 = h.elements.get('kv-list').children[1].children[1];
+  const delBtn2 = keyRowOps2.children[keyRowOps2.children.length - 1];
+  assert.equal(delBtn2.textContent, '删?');
+  delBtn2.click();
+  await h.flush();
+  assert.equal(calls.some(c => c.op === 'remove' && c.id === 'vk_0123456789ab'), true);
+
+  // Closing panel wipes any partially typed secret in #kv-input-key
+  h.elements.get('kv-toggle-add-btn').click();
+  h.elements.get('kv-input-key').value = 'AIzaSyUnsavedDraftSecret1234567890';
+  h.elements.get('close-quota').click();
+  assert.equal(h.elements.get('kv-input-key').value, '');
+  assert.equal(h.elements.get('kv-add-form').hidden, true);
+
+  // Explicit click on "立即重启" invokes official relaunchApp once
+  h.elements.get('badge-quota').click();
+  h.elements.get('ak-relaunch-btn').click();
+  await h.flush();
+  assert.equal(relaunchCount, 1);
+
+  api.dispose();
 });
 
 

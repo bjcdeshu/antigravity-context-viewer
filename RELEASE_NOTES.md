@@ -1,3 +1,28 @@
+# Release Notes — v3.4.0
+
+## Antigravity Context & Token Viewer v3.4.0
+
+### Highlights
+1. **API Key 记账引擎重构（主进程单点、按唯一轮次精准倒扣，根治双倍扣费与跨日串账）**
+   - 彻底弃用旧版渲染层 `dailyMap` 按天相减 + `getUnarchivedLiveDeltaUSD()` 单向棘轮，改为在主进程侧维护 `v3` 逐轮幂等账本（以 `convId + canonicalRid` 去重，实时轮询与磁盘归因共享同一轮次键，彻底消除每轮双倍扣费及多窗口竞态，单轮单价修正支持双向自动对齐）。
+   - 严格限定仅计入 **Gemini 家族模型**（自动排除 `Claude Opus/Sonnet`、`GPT-OSS` 等非 Gemini 模型），并统一按官方实付生效价（`pricingMode: 'actual'`，尊重 `gemini-3.8-flash` 等官方促销期单价）核算；支持旧版 `v2` 账本无缝迁移、跨模式/待重启期间严格保持按当前运行 Key 计费，以及超 2 天已结算轮次自动压缩落账。
+
+2. **配额面板内置「DPAPI / Keychain 本地加密 Key 保险箱 + 订阅 ⇄ 多 Key 一键切换」**
+   - 新增独立模块 `apikey-vault.js`，通过 Electron 原生 `safeStorage`（Windows DPAPI / macOS Keychain / Linux 受保护 SecretService，显式拒绝 Linux `basic_text` 明文回退与损坏文件覆写）在本地 `state/apikey-vault.json` 中仅存密文与脱敏尾号，明文绝不落盘、绝不回传渲染层、绝不入日志。
+   - 在现有「配额 / API Key」浮层底部克制收纳「计费通道」区块（顶栏零新增单元；非本地/远端 SSH/旧宿主自动隐藏）：支持一次录入永久复用多把 Key、原生受信任粘贴、切回账号订阅不丢 Key、同尾号消歧，以及切换后温和提示「待重启生效」与手动点击「立即重启」（调用官方 `app:relaunch`，绝不自动打断正在运行的线程）。
+
+---
+
+# Release Notes — v3.3.3
+
+## Antigravity Context & Token Viewer v3.3.3
+
+### Highlights
+1. **全面适配 Antigravity `v2.40.0+` 本机 HTTP 回环协议迁移（双协议 `http:` + `https:` 兼容）**
+   - 适配 `v2.40.0` 将本机 Hub `WINDOW_ORIGIN` 与 Connect-RPC 通道切换为 `http://127.0.0.1:<httpPort>`，全链路升级 `auth-provider.js`、`meter-main.js`、`meter-preload.js`、`meter-renderer.js`、`meter-collector.js`、`local-api.js`、`cli.js`、`install.js`、`restore.js` 与 `runtime-check.js`，同时严格维持同源/同端口/非远端安全边界。
+
+---
+
 # Release Notes — v3.2.2
 
 ## Antigravity Context & Token Viewer v3.2.2
