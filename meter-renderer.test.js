@@ -2325,3 +2325,250 @@ test('v3.4.0: restrained channel switcher hides when unsupported, supports clipb
 
 
 
+
+test('v3.5.0: Managed Team quota capsule (7d ~pct% / 7d $spent), Carbon 1x/3x toggle, hide/reopen, and exhaustion bookmark UI', async () => {
+  const h = harness();
+  const api = h.sandbox.__AGContextMeter;
+  const teamMutations = [];
+  let teamSlot = {
+    kind: 'team',
+    ledgerVersion: 3,
+    summaryOnly: true,
+    warnRemainingPct: 20,
+    carbonWeight: 1,
+    rawSpentUSD: 132,
+    carbonSpentUSD: 120,
+    neonSpentUSD: 12,
+    otherSpentUSD: 0,
+    weightedSpentUSD: 132,
+    spentUSD: 132,
+    billedTurnCount: 42,
+    hidden: false
+  };
+
+  const teamQuotaPayload = {
+    apiKeyStatus: { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' },
+    quotaSummary: {
+      groups: [
+        { displayName: 'Gemini Models', description: 'Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator.' }
+      ]
+    },
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    accountDomain: 'sorrelcraft.tech'
+  };
+
+  h.sandbox.window.contextMeterAPI = {
+    scan: () => new Promise(() => {}),
+    getTokenHistory: async () => ({ ok: true, json: JSON.stringify({ updatedAt: '2026-12-19 10:00:00', summary: { grandTotalTokens: 1000 }, dailyMap: {} }) }),
+    getQuotaStatus: async () => ({
+      ok: true,
+      teamLedgerSupported: true,
+      json: JSON.stringify(teamQuotaPayload),
+      runningSlot: { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' },
+      ledgerStore: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': teamSlot } },
+      vault: { items: [], selectedVaultId: '', encryptionAvailable: true }
+    }),
+    anchorApiKeyLedger: async () => ({ ok: true }),
+    configureTeamLedger: async payload => {
+      teamMutations.push(payload);
+      const next = { ...teamSlot };
+      if (payload.carbonWeight !== undefined) next.carbonWeight = payload.carbonWeight;
+      if (payload.capCleared === true) {
+        delete next.weeklyCapUSD;
+        next.capCleared = true;
+      } else if (payload.weeklyCapUSD != null) {
+        next.weeklyCapUSD = payload.weeklyCapUSD;
+        delete next.capCleared;
+      }
+      if (payload.warnRemainingPct != null) next.warnRemainingPct = payload.warnRemainingPct;
+      if (payload.resetCycle === true) {
+        next.rawSpentUSD = 0;
+        next.carbonSpentUSD = 0;
+        next.neonSpentUSD = 0;
+        next.weightedSpentUSD = 0;
+        next.spentUSD = 0;
+        next.cycleResetAt = Date.now();
+        delete next.lastExhaustion;
+      } else {
+        next.weightedSpentUSD = next.carbonSpentUSD * (next.carbonWeight === 3 ? 3 : 1) + next.neonSpentUSD + next.otherSpentUSD;
+        next.spentUSD = next.weightedSpentUSD;
+      }
+      teamSlot = next;
+      return { ok: true, store: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': teamSlot } } };
+    },
+    setApiKeyLedgerHidden: async (slotId, hidden) => {
+      teamSlot = { ...teamSlot, hidden: Boolean(hidden) };
+      return { ok: true, store: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': teamSlot } } };
+    },
+    recordTeamExhausted: async payload => {
+      teamSlot = {
+        ...teamSlot,
+        lastExhaustion: {
+          capturedAt: Date.now(),
+          dateKey: '2026-12-19',
+          rawSpentUSD: teamSlot.rawSpentUSD,
+          weightedSpentUSD: teamSlot.weightedSpentUSD,
+          carbonSpentUSD: teamSlot.carbonSpentUSD,
+          neonSpentUSD: teamSlot.neonSpentUSD,
+          otherSpentUSD: 0,
+          carbonWeight: teamSlot.carbonWeight,
+          billedTurnCount: 42,
+          model: payload.model || ''
+        }
+      };
+      return { ok: true, store: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': teamSlot } } };
+    }
+  };
+
+  await api.syncQuotaStatusForTest(true);
+  await h.flush();
+
+  // 1) Default 1x Carbon ($132 / $600 -> 78% remaining -> 7d ~78%)
+  const badgeQuota = h.elements.get('badge-quota');
+  assert.equal(badgeQuota.hidden, false, 'Team account must keep 3rd topbar capsule visible');
+  assert.equal(badgeQuota.getAttribute('data-mode'), 'team');
+  assert.equal(badgeQuota.getAttribute('data-ring'), 'on');
+  assert.equal(h.elements.get('quota-amount').textContent, '7d ~78%');
+  assert.equal(h.elements.get('panel-quota-pill').textContent, 'sorrelcraft.tech');
+  assert.equal(h.elements.get('quota-view-team').hidden, false);
+  assert.equal(h.elements.get('quota-view-sub').hidden, true);
+  assert.equal(h.elements.get('tm-stat-rem').textContent, '~$468');
+  assert.equal(h.elements.get('tm-stat-spent').textContent, '$132.00');
+
+  // 2) Switch to 3x Carbon ($120*3 + $12 = $372 / $600 -> 38% remaining -> 7d ~38%)
+  h.elements.get('tm-weight-3').click();
+  await h.flush();
+  assert.equal(h.elements.get('quota-amount').textContent, '7d ~38%');
+  assert.equal(h.elements.get('tm-weight-3').getAttribute('data-active'), 'true');
+  assert.equal(h.elements.get('tm-stat-rem').textContent, '~$228');
+  assert.equal(h.elements.get('tm-stat-spent').textContent, '$372.00');
+
+  // 3) Clear weekly cap -> falls back cleanly to pure spend display '7d $132'
+  h.elements.get('tm-input-cap').value = '';
+  h.elements.get('tm-save-btn').click();
+  await h.flush();
+  assert.equal(h.elements.get('quota-amount').textContent, '7d $132');
+  assert.equal(h.elements.get('tm-stat-rem').textContent, '仅计已用');
+
+  // 4) Hide & reopen via #apikey-ledger-reopen ('团队配额')
+  h.elements.get('tm-hide-btn').click();
+  await h.flush();
+  assert.equal(badgeQuota.hidden, true);
+  assert.equal(h.elements.get('apikey-ledger-reopen').hidden, false);
+  assert.equal(h.elements.get('apikey-ledger-reopen').textContent, '团队配额');
+  h.elements.get('apikey-ledger-reopen').click();
+  await h.flush();
+  assert.equal(badgeQuota.hidden, false);
+
+  // 5) Model-less quota_exhausted following a Gemini turn must NOT inherit previousValidContext to record Team exhaustion
+  h.pending[0].resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [
+        { stepIndices: [1], chatModel: { model: 'gemini-4-carbon', usage: { inputTokens: 8000, outputTokens: 200 } } },
+        { stepIndices: [2], chatModel: { retryInfos: [{ error: 'RESOURCE_EXHAUSTED: quota exceeded' }] } }
+      ]
+    })
+  });
+  await h.flush();
+  assert.equal(teamSlot.lastExhaustion, undefined, 'Model-less failure must not trigger Team exhaustion bookmark');
+
+  // 6) First-poll Gemini quota_exhausted on a brand-new chat (fresh stepTimestampMs) records exhaustion bookmark
+  h.sandbox.location.pathname = '/c/99999999-9999-9999-9999-999999999999';
+  h.tick();
+  const freshPoll = h.pending[h.pending.length - 1];
+  freshPoll.resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [
+        {
+          stepIndices: [1],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M556',
+            createdAt: new Date().toISOString(),
+            retryInfos: [{ error: 'RESOURCE_EXHAUSTED: quota exceeded' }]
+          }
+        }
+      ]
+    })
+  });
+  await h.flush();
+  await h.flush();
+  assert.equal(teamSlot.lastExhaustion?.model, 'MODEL_PLACEHOLDER_M556');
+  assert.equal(h.elements.get('tm-exhausted-bar').hidden, false);
+
+  // 7) After cycle reset, opening a chat with a pre-reset exhaustion (45s BEFORE cycleResetAt) must NOT record snapshot
+  h.elements.get('tm-reset-cycle-btn').click();
+  await h.flush();
+  assert.equal(teamSlot.lastExhaustion, undefined);
+  h.sandbox.location.pathname = '/c/88888888-8888-8888-8888-888888888888';
+  h.tick();
+  const preResetPoll = h.pending[h.pending.length - 1];
+  preResetPoll.resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [
+        {
+          stepIndices: [1],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M556',
+            createdAt: new Date(teamSlot.cycleResetAt - 45000).toISOString(),
+            retryInfos: [{ error: 'RESOURCE_EXHAUSTED: quota exceeded' }]
+          }
+        }
+      ]
+    })
+  });
+  await h.flush();
+  await h.flush();
+  assert.equal(teamSlot.lastExhaustion, undefined, 'Pre-reset exhaustion must not freeze the new cycle snapshot');
+
+  api.dispose();
+
+  // 8) Cold-startup race on a BRAND-NEW Team ledger (slotCreatedAt > failure stepTimestampMs, no cycleResetAt): buffered exhaustion flushes and passes observedAt
+  const hCold = harness();
+  const apiCold = hCold.sandbox.__AGContextMeter;
+  let coldRecordedPayload = null;
+  const coldFailureTs = Date.now() - 2000;
+  hCold.pending[0].resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [
+        {
+          stepIndices: [1],
+          chatModel: {
+            model: 'gemini-4-carbon',
+            createdAt: new Date(coldFailureTs).toISOString(),
+            retryInfos: [{ error: 'RESOURCE_EXHAUSTED: quota exceeded' }]
+          }
+        }
+      ]
+    })
+  });
+  await hCold.flush();
+  const brandNewTeamSlot = { ...teamSlot, slotCreatedAt: Date.now() + 500 };
+  delete brandNewTeamSlot.cycleResetAt;
+  delete brandNewTeamSlot.lastExhaustion;
+  hCold.sandbox.window.contextMeterAPI = {
+    scan: () => new Promise(() => {}),
+    getTokenHistory: async () => ({ ok: true, json: JSON.stringify({ updatedAt: '2026-12-19 10:00:00', summary: { grandTotalTokens: 1000 }, dailyMap: {} }) }),
+    getQuotaStatus: async () => ({
+      ok: true,
+      teamLedgerSupported: true,
+      json: JSON.stringify(teamQuotaPayload),
+      runningSlot: { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' },
+      ledgerStore: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': brandNewTeamSlot } },
+      vault: { items: [], selectedVaultId: '', encryptionAvailable: true }
+    }),
+    configureTeamLedger: async () => ({ ok: true }),
+    recordTeamExhausted: async payload => {
+      coldRecordedPayload = payload;
+      return { ok: true, store: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': brandNewTeamSlot } } };
+    }
+  };
+  await apiCold.syncQuotaStatusForTest(true);
+  await hCold.flush();
+  assert.equal(coldRecordedPayload?.model, 'gemini-4-carbon', 'Brand-new Team ledger created after buffered failure must still record exhaustion');
+  assert.equal(typeof coldRecordedPayload?.observedAt, 'number', 'Renderer must forward observedAt over IPC');
+  apiCold.dispose();
+});

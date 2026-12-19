@@ -15,12 +15,16 @@
     normalizeQuotaSummary,
     resolveApiKeySlotId,
     isGeminiApiKeyModel,
+    resolveManagedTeamProfile,
     normalizeApiKeyLedgerStore,
     anchorApiKeyLedgerSlot,
+    configureTeamLedgerSlot,
+    recordTeamExhaustionInStore,
     reconcileApiKeyLedgerStore,
     computeGeminiActualCostSinceDate,
     computeStandardCostSinceDate,
     evaluateApiKeyBalance,
+    evaluateTeamQuotaPool,
     applyPostCompactionContext,
     formatResetTimeZh
   } = (globalThis.__AGContextMeterCore || {});
@@ -62,7 +66,7 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.4.0';
+  const METER_VERSION = '3.5.0';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const QUOTA_RING_RADIUS = RING_RADIUS;
@@ -502,6 +506,21 @@
     }
     .ak-btn-ghost:hover{background:var(--ag-toolbar-bg-hover);color:var(--ag-text-primary)}
     .ak-meta{font-size:var(--ag-fs-meta);color:var(--ag-text-muted);margin-top:7px;line-height:1.45;font-variant-numeric:tabular-nums}
+    .tm-weight-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:9px}
+    .tm-seg-group{display:inline-flex;align-items:center;padding:2px;border-radius:var(--ag-radius-full);background:var(--ag-well);border:1px solid var(--ag-border);gap:2px}
+    .tm-seg-btn{
+      height:21px;padding:0 9px;border-radius:var(--ag-radius-full);
+      font-size:10.5px;color:var(--ag-text-muted);font-variant-numeric:tabular-nums;
+      transition:background-color .12s ease,color .12s ease;
+    }
+    .tm-seg-btn:hover{color:var(--ag-text-primary)}
+    .tm-seg-btn[data-active="true"]{background:var(--ag-accent);color:#ffffff;font-weight:var(--ag-w-semibold)}
+    .tm-exhausted-bar{
+      margin-top:7px;padding:5px 8px;border-radius:var(--ag-radius-md);
+      background:var(--ag-well);border:1px solid var(--ag-border);
+      font-size:10.5px;color:var(--ag-warn);line-height:1.4;font-variant-numeric:tabular-nums;
+    }
+    .tm-exhausted-bar[hidden]{display:none!important}
     .kv-restart-bar{
       display:flex;align-items:center;justify-content:space-between;gap:8px;
       padding:7px 9px;margin-bottom:9px;border-radius:var(--ag-radius-md);
@@ -1120,6 +1139,49 @@
 
     <div id="quota-view-sub">
       <div id="quota-groups-list"></div>
+    </div>
+
+    <div id="quota-view-team" hidden>
+      <div id="tm-stats-wrap" class="key-stats">
+        <div class="key-stat">
+          <div class="key-stat-label">预估池剩余</div>
+          <div id="tm-stat-rem" class="key-stat-val">—</div>
+        </div>
+        <div class="key-stat">
+          <div id="tm-stat-spent-lbl" class="key-stat-label">近 7d 已用</div>
+          <div id="tm-stat-spent" class="key-stat-val">$0.00</div>
+        </div>
+        <div class="key-stat">
+          <div class="key-stat-label">周基准池</div>
+          <div id="tm-stat-cap" class="key-stat-val">$600</div>
+        </div>
+      </div>
+      <div id="tm-breakdown-meta" class="ak-meta">按组织域名独立建槽，滚动统计近 7 天本机团队 Gemini 调用。</div>
+      <div id="tm-exhausted-bar" class="tm-exhausted-bar" hidden></div>
+      <div class="tm-weight-row">
+        <span class="ak-lbl">Carbon 池权重</span>
+        <div id="tm-weight-group" class="tm-seg-group" role="group" aria-label="Carbon 配额池折算权重">
+          <button id="tm-weight-1" type="button" class="tm-seg-btn" data-tm-weight="1" data-active="true">1× 实测默认</button>
+          <button id="tm-weight-3" type="button" class="tm-seg-btn" data-tm-weight="3" data-active="false">3× 保守折算</button>
+        </div>
+      </div>
+      <div class="ak-form">
+        <label class="ak-field" for="tm-input-cap">
+          <span class="ak-lbl">周基准池 ($, 留空仅计已用)</span>
+          <input id="tm-input-cap" class="ak-input" type="number" step="10" min="1" placeholder="默认 600 (5席×120)" />
+        </label>
+        <label class="ak-field" for="tm-input-warn-pct">
+          <span class="ak-lbl">低水位预警 (%)</span>
+          <input id="tm-input-warn-pct" class="ak-input" type="number" step="1" min="1" max="95" placeholder="默认 20" />
+        </label>
+      </div>
+      <div class="ak-actions">
+        <div class="ak-actions-left">
+          <button id="tm-reset-cycle-btn" class="ak-btn-ghost" type="button" title="将当前时刻之前的团队用量归零，重新起算新周期">重置本轮</button>
+          <button id="tm-hide-btn" class="ak-btn-ghost" type="button" title="在顶栏隐藏此胶囊；后续可在「Token 用量一览」右上角重新唤出">顶栏隐藏</button>
+        </div>
+        <button id="tm-save-btn" class="ak-btn-primary" type="button">保存设置</button>
+      </div>
     </div>
 
     <div id="quota-view-apikey" hidden>
@@ -3127,11 +3189,13 @@
   el('overflow-quota-btn')?.addEventListener('click', () => showPanel('quota'));
   el('overflow-tokens-btn')?.addEventListener('click', () => showPanel('tokens'));
   el('apikey-ledger-reopen')?.addEventListener('click', () => {
-    setActiveApiKeyHidden(false);
+    if (quotaHostState.apiKeyStatus?.active) setActiveApiKeyHidden(false);
+    else if (getActiveTeamProfile()?.active) setActiveTeamHidden(false);
     showPanel('quota');
   });
   el('panel-open-quota-btn')?.addEventListener('click', () => {
     if (quotaHostState.apiKeyStatus?.active) setActiveApiKeyHidden(false);
+    else if (getActiveTeamProfile()?.active) setActiveTeamHidden(false);
     showPanel('quota');
   });
   el('close').addEventListener('click', () => showPanel('none'));
@@ -3144,6 +3208,22 @@
     void setActiveApiKeyHidden(true);
     showPanel('none');
   });
+  el('tm-save-btn')?.addEventListener('click', () => { void saveTeamSettingsFromForm(); });
+  el('tm-reset-cycle-btn')?.addEventListener('click', () => { void resetActiveTeamCycle(); });
+  el('tm-hide-btn')?.addEventListener('click', () => {
+    void setActiveTeamHidden(true);
+    showPanel('none');
+  });
+  el('tm-weight-1')?.addEventListener('click', () => { void setTeamCarbonWeight(1); });
+  el('tm-weight-3')?.addEventListener('click', () => { void setTeamCarbonWeight(3); });
+  for (const inputId of ['tm-input-cap', 'tm-input-warn-pct']) {
+    el(inputId)?.addEventListener('keydown', e => {
+      if (e?.key === 'Enter') {
+        e.preventDefault?.();
+        void saveTeamSettingsFromForm();
+      }
+    });
+  }
   for (const inputId of ['ak-input-balance', 'ak-input-warn']) {
     el(inputId)?.addEventListener('keydown', e => {
       if (e?.key === 'Enter') {
@@ -4039,6 +4119,22 @@
     return typeof window !== 'undefined' && typeof window.contextMeterAPI?.anchorApiKeyLedger === 'function';
   }
 
+  function hasMainProcessTeamAuthority() {
+    return Boolean(
+      quotaHostState.teamLedgerSupported &&
+      typeof window !== 'undefined' &&
+      typeof window.contextMeterAPI?.configureTeamLedger === 'function'
+    );
+  }
+
+  function isTeamHotReloadPendingRestart() {
+    return Boolean(
+      typeof window !== 'undefined' &&
+      typeof window.contextMeterAPI?.getQuotaStatus === 'function' &&
+      !hasMainProcessTeamAuthority()
+    );
+  }
+
   function normalizeLoadedLedgerStore(rawObj) {
     if (typeof normalizeApiKeyLedgerStore === 'function') {
       return normalizeApiKeyLedgerStore(rawObj);
@@ -4095,10 +4191,12 @@
     loaded: false,
     busy: false,
     lastSyncAt: 0,
+    teamLedgerSupported: false,
     apiKeyStatus: null,
     runningSlot: null,
     quotaSummary: null,
     userTier: null,
+    accountDomain: '',
     error: ''
   };
   const vaultState = {
@@ -4115,8 +4213,27 @@
     statusTone: ''
   };
   let formBoundSlotId = '';
+  let lastExhaustedStepStamp = '';
+  let pendingTeamExhaustion = null;
   let lastQuotaPillWideText = '';
   let lastQuotaPillCompactText = '';
+
+  function getActiveTeamProfile() {
+    if (typeof resolveManagedTeamProfile !== 'function') return { active: false };
+    return resolveManagedTeamProfile({
+      apiKeyStatus: getRunningApiKeyStatusForFallback(),
+      quotaSummary: quotaHostState.quotaSummary,
+      userTier: quotaHostState.userTier || ANTIGRAVITY_TOKEN_DATA.userTier,
+      accountDomain: quotaHostState.accountDomain,
+      cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs,
+      currentModel: state.latest?.rawModel || state.latest?.model || '',
+      nowMs: Date.now()
+    });
+  }
+
+  function isManagedTeamActiveNow() {
+    return Boolean(!quotaHostState.apiKeyStatus?.active && getActiveTeamProfile()?.active);
+  }
 
   function getActiveApiKeySlot() {
     if (quotaHostState.runningSlot && quotaHostState.runningSlot.active && quotaHostState.runningSlot.slotId) {
@@ -4170,11 +4287,17 @@
       if (!r || !r.rid || !r.rawModel) continue;
       if (typeof isGeminiApiKeyModel === 'function' && !isGeminiApiKeyModel(r.rawModel, configs)) continue;
       const dk = /^\d{4}-\d{2}-\d{2}$/.test(String(r.dateKey || '')) ? String(r.dateKey) : todayStr;
-      const calc = calculateTurnCost(
+      const actualCalc = calculateTurnCost(
         { rawModel: r.rawModel, input: r.input, cache: r.cache, output: r.output, dateKey: dk },
         { pricingMode: 'actual', cascadeModelConfigs: configs }
       );
-      if (calc.costUSD >= 0) out.push([`${convId}:${r.rid}`, dk, calc.costUSD]);
+      const stdCalc = calculateTurnCost(
+        { rawModel: r.rawModel, input: r.input, cache: r.cache, output: r.output, dateKey: dk },
+        { pricingMode: 'standard', cascadeModelConfigs: configs }
+      );
+      if (actualCalc.costUSD >= 0) {
+        out.push([`${convId}:${r.rid}`, dk, actualCalc.costUSD, stdCalc.modelKey || '', stdCalc.costUSD]);
+      }
     }
     return out;
   }
@@ -4221,26 +4344,25 @@
   }
 
   function reconcileActiveApiKeySpend(liveTurns = []) {
-    if (hasMainProcessLedgerAuthority()) return;
     if (!quotaHostState.loaded || quotaHostState.apiKeyStatus?.statusUnknown) return;
     const runningAk = getRunningApiKeyStatusForFallback();
-    if (isLegacyPreloadMainProcess()) {
-      if (!runningAk?.active) {
-        if (apiKeyLedgerStore.lastActiveMode !== 'subscription') {
-          apiKeyLedgerStore.lastActiveMode = 'subscription';
-          persistLocalFallbackLedgers();
-        }
-        return;
-      }
+    const teamProfile = getActiveTeamProfile();
+    if (runningAk?.active && hasMainProcessLedgerAuthority()) return;
+    if (!runningAk?.active && teamProfile?.active && (hasMainProcessTeamAuthority() || isTeamHotReloadPendingRestart())) return;
+    if (!runningAk?.active && !teamProfile?.active && hasMainProcessLedgerAuthority()) return;
+
+    if (isLegacyPreloadMainProcess() && runningAk?.active) {
       reconcileLegacyHotUpdateHistorySpend(runningAk);
       return;
     }
     if (typeof reconcileApiKeyLedgerStore !== 'function') return;
     const todayStr = formatLocalYmd(new Date());
     const res = reconcileApiKeyLedgerStore(apiKeyLedgerStore, {
-      apiKeyStatus: runningAk,
+      apiKeyStatus: runningAk || { active: false },
+      teamProfile,
+      cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs,
       turns: [],
-      turnsReady: hasConfirmedTokenHistory && (!liveTurns || liveTurns.length === 0),
+      turnsReady: false,
       liveTurns: Array.isArray(liveTurns) ? liveTurns : [],
       todayKey: todayStr
     });
@@ -4252,8 +4374,11 @@
 
   async function reportNewLiveApiKeyTurns(convId, rows) {
     if (!convId || !Array.isArray(rows) || rows.length === 0) return;
-    if (!quotaHostState.apiKeyStatus?.active) return;
-    if (hasMainProcessLedgerAuthority() && typeof window.contextMeterAPI?.reportLiveGeminiTurns === 'function') {
+    const isAk = Boolean(quotaHostState.apiKeyStatus?.active);
+    const isTeam = !isAk && isManagedTeamActiveNow();
+    if (!isAk && !isTeam) return;
+    const useMainIpc = (isAk && hasMainProcessLedgerAuthority()) || (isTeam && hasMainProcessTeamAuthority());
+    if (useMainIpc && typeof window.contextMeterAPI?.reportLiveGeminiTurns === 'function') {
       try {
         const res = await window.contextMeterAPI.reportLiveGeminiTurns(convId, rows);
         if (res?.ok && res.store) {
@@ -4398,6 +4523,193 @@
     apiKeyLedgerStore.slots[slot.slotId] = { ...cur, hidden: Boolean(hidden) };
     persistLocalFallbackLedgers();
     renderQuotaCapsuleAndPanel(true);
+  }
+
+  function populateTeamInputsFromActiveSlot(teamProfile = null) {
+    const tp = teamProfile || getActiveTeamProfile();
+    if (!tp || !tp.active || !tp.slotId) return;
+    formBoundSlotId = tp.slotId;
+    const entry = apiKeyLedgerStore.slots[tp.slotId] || null;
+    const capIn = el('tm-input-cap');
+    const warnIn = el('tm-input-warn-pct');
+    if (capIn) {
+      if (entry?.capCleared) {
+        capIn.value = '';
+      } else if (entry && entry.weeklyCapUSD != null && Number.isFinite(Number(entry.weeklyCapUSD))) {
+        capIn.value = String(entry.weeklyCapUSD);
+      } else {
+        capIn.value = String(tp.defaultCapUSD || 600);
+      }
+    }
+    if (warnIn) {
+      warnIn.value = (entry && entry.warnRemainingPct != null && Number.isFinite(Number(entry.warnRemainingPct)))
+        ? String(entry.warnRemainingPct)
+        : '20';
+    }
+  }
+
+  async function applyTeamConfigMutation(patch) {
+    const tp = getActiveTeamProfile();
+    if (!tp || !tp.active || tp.identityPending || !tp.slotId) return false;
+    if (isTeamHotReloadPendingRestart()) return false;
+    if (hasMainProcessTeamAuthority()) {
+      try {
+        const res = await window.contextMeterAPI.configureTeamLedger({
+          slotId: tp.slotId,
+          ...patch
+        });
+        if (res?.ok && res.store) {
+          adoptAuthoritativeLedgerStore(res.store);
+          populateTeamInputsFromActiveSlot(tp);
+          renderQuotaCapsuleAndPanel(true);
+          return true;
+        }
+        if (res?.error) {
+          const metaEl = el('tm-breakdown-meta');
+          if (metaEl) metaEl.textContent = res.error;
+        }
+      } catch {}
+      return false;
+    }
+    if (typeof configureTeamLedgerSlot === 'function') {
+      const todayStr = formatLocalYmd(new Date());
+      const res = configureTeamLedgerSlot(apiKeyLedgerStore, {
+        slotId: tp.slotId,
+        ...patch,
+        turns: [],
+        turnsReady: true,
+        isActiveSlot: true,
+        todayKey: todayStr,
+        cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
+      });
+      if (res.mutated) {
+        apiKeyLedgerStore = res.store;
+        persistLocalFallbackLedgers();
+      }
+      populateTeamInputsFromActiveSlot(tp);
+      renderQuotaCapsuleAndPanel(true);
+      return true;
+    }
+    return false;
+  }
+
+  function saveTeamSettingsFromForm() {
+    const capIn = el('tm-input-cap');
+    const warnIn = el('tm-input-warn-pct');
+    const rawCap = String(capIn?.value ?? '').trim();
+    if (capIn?.validity?.badInput || (rawCap !== '' && (!Number.isFinite(Number(rawCap)) || Number(rawCap) <= 0))) {
+      const metaEl = el('tm-breakdown-meta');
+      if (metaEl) metaEl.textContent = '请输入大于 0 的周基准池金额，或留空后保存切换为「仅计已用」。';
+      return false;
+    }
+    const rawWarn = String(warnIn?.value ?? '').trim();
+    const warnRemainingPct = (rawWarn !== '' && Number.isFinite(Number(rawWarn)))
+      ? Math.max(1, Math.min(95, Math.round(Number(rawWarn))))
+      : 20;
+    if (rawCap === '') {
+      return applyTeamConfigMutation({ capCleared: true, weeklyCapUSD: null, warnRemainingPct });
+    }
+    return applyTeamConfigMutation({ capCleared: false, weeklyCapUSD: Number(Number(rawCap).toFixed(2)), warnRemainingPct });
+  }
+
+  function setTeamCarbonWeight(weight) {
+    const w = Number(weight) === 3 ? 3 : 1;
+    return applyTeamConfigMutation({ carbonWeight: w });
+  }
+
+  function resetActiveTeamCycle() {
+    pendingTeamExhaustion = null;
+    const extraBaselineTurnKeys = collectCurrentSessionBaselineTurnKeys();
+    return applyTeamConfigMutation({
+      resetCycle: true,
+      extraBaselineTurnKeys
+    });
+  }
+
+  function setActiveTeamHidden(hidden) {
+    const tp = getActiveTeamProfile();
+    if (!tp || !tp.active || !tp.slotId) return;
+    if (hasMainProcessTeamAuthority() && typeof window.contextMeterAPI?.setApiKeyLedgerHidden === 'function') {
+      void (async () => {
+        try {
+          const res = await window.contextMeterAPI.setApiKeyLedgerHidden(tp.slotId, Boolean(hidden));
+          if (res?.ok && res.store) {
+            adoptAuthoritativeLedgerStore(res.store);
+            renderQuotaCapsuleAndPanel(true);
+          }
+        } catch {}
+      })();
+      return;
+    }
+    void applyTeamConfigMutation({ hidden: Boolean(hidden) });
+  }
+
+  function maybeRecordTeamExhaustionSnapshot(convId, latestSummary, candidateObservedAt = Date.now()) {
+    if (!convId || !latestSummary || latestSummary.status !== 'quota_exhausted') return;
+    if (isTeamHotReloadPendingRestart()) return;
+    const tp = getActiveTeamProfile();
+    if (!tp || !tp.active || tp.identityPending || !tp.slotId) return;
+    // Require `ownRawModel` directly from the failing row (never inherited from `previousValidContext`).
+    const ownRaw = String(latestSummary.ownRawModel || '').trim();
+    if (!ownRaw || (typeof isGeminiApiKeyModel === 'function' && !isGeminiApiKeyModel(ownRaw, ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs))) {
+      return;
+    }
+    const slotEntry = apiKeyLedgerStore?.slots?.[tp.slotId] || null;
+    const cycleResetAt = Number(slotEntry?.cycleResetAt) || 0;
+    const stepTsMs = (latestSummary.stepTimestampMs != null && Number.isFinite(Number(latestSummary.stepTimestampMs)))
+      ? Number(latestSummary.stepTimestampMs)
+      : null;
+    if (cycleResetAt > 0) {
+      if (stepTsMs !== null && stepTsMs <= cycleResetAt) return;
+      if (stepTsMs === null && candidateObservedAt <= cycleResetAt) return;
+    }
+    const stepKey = `${convId}:${latestSummary.lastStepIndex ?? 'last'}:${cycleResetAt}`;
+    if (stepKey === lastExhaustedStepStamp) return;
+    lastExhaustedStepStamp = stepKey;
+    const modelName = ownRaw.slice(0, 64);
+    if (hasMainProcessTeamAuthority() && typeof window.contextMeterAPI?.recordTeamExhausted === 'function') {
+      void (async () => {
+        try {
+          const res = await window.contextMeterAPI.recordTeamExhausted({
+            slotId: tp.slotId,
+            model: modelName,
+            observedAt: candidateObservedAt,
+            ...(stepTsMs !== null ? { stepTimestampMs: stepTsMs } : {})
+          });
+          if (res?.ok && res.store) {
+            adoptAuthoritativeLedgerStore(res.store);
+            renderQuotaCapsuleAndPanel(false);
+          }
+        } catch {}
+      })();
+      return;
+    }
+    if (typeof recordTeamExhaustionInStore === 'function') {
+      const res = recordTeamExhaustionInStore(apiKeyLedgerStore, {
+        slotId: tp.slotId,
+        model: modelName,
+        observedAt: candidateObservedAt,
+        ...(stepTsMs !== null ? { stepTimestampMs: stepTsMs } : {}),
+        todayKey: formatLocalYmd(new Date()),
+        cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
+      });
+      if (res.mutated) {
+        apiKeyLedgerStore = res.store;
+        persistLocalFallbackLedgers();
+        renderQuotaCapsuleAndPanel(false);
+      }
+    }
+  }
+
+  function flushPendingTeamExhaustion() {
+    if (!pendingTeamExhaustion || !quotaHostState.loaded) return;
+    const cand = pendingTeamExhaustion;
+    pendingTeamExhaustion = null;
+    if (Date.now() - cand.observedAt > 120000) return;
+    if (state.route && cand.convId !== state.route) return;
+    if (isManagedTeamActiveNow()) {
+      maybeRecordTeamExhaustionSnapshot(cand.convId, cand.summary, cand.observedAt);
+    }
   }
 
   function setVaultFeedback(elId, msg, tone = '') {
@@ -4944,6 +5256,7 @@
     const pPill = el('panel-quota-pill');
     const pRefresh = el('quota-refresh-btn');
     const viewSub = el('quota-view-sub');
+    const viewTeam = el('quota-view-team');
     const viewAk = el('quota-view-apikey');
 
     if (isApiKeyActive) {
@@ -4956,7 +5269,10 @@
         ? evaluateApiKeyBalance(entry)
         : { configured: false, hidden: false, warnUSD: 15, spentUSD: 0, remainingUSD: null, tone: 'muted', pillText: 'KEY', compactPillText: 'KEY' };
 
-      if (reopenBtn) reopenBtn.hidden = !evalRes.hidden;
+      if (reopenBtn) {
+        reopenBtn.hidden = !evalRes.hidden;
+        if (evalRes.hidden) reopenBtn.textContent = 'KEY 余额';
+      }
       if (panelOpenQuotaBtn) {
         panelOpenQuotaBtn.hidden = false;
         panelOpenQuotaBtn.textContent = 'KEY 余额';
@@ -5010,6 +5326,7 @@
       }
       if (pRefresh) pRefresh.hidden = true;
       if (viewSub) viewSub.hidden = true;
+      if (viewTeam) viewTeam.hidden = true;
       if (viewAk) viewAk.hidden = false;
 
       const statsWrap = el('ak-stats-wrap');
@@ -5052,6 +5369,181 @@
       : { hasQuota: false, groups: [] };
 
     if (!normQuota.hasQuota) {
+      const teamProfile = getActiveTeamProfile();
+      if (teamProfile && teamProfile.active) {
+        if (teamProfile.slotId && formBoundSlotId !== teamProfile.slotId) {
+          populateTeamInputsFromActiveSlot(teamProfile);
+        }
+        const tEntry = teamProfile.slotId ? (apiKeyLedgerStore.slots[teamProfile.slotId] || null) : null;
+        const evalTeam = typeof evaluateTeamQuotaPool === 'function'
+          ? evaluateTeamQuotaPool(tEntry, teamProfile)
+          : {
+              configured: true,
+              capCleared: false,
+              hidden: false,
+              capUSD: teamProfile.defaultCapUSD || 600,
+              warnPct: 20,
+              carbonWeight: 1,
+              rawSpentUSD: 0,
+              weightedSpentUSD: 0,
+              carbonSpentUSD: 0,
+              neonSpentUSD: 0,
+              otherSpentUSD: 0,
+              remainingUSD: teamProfile.defaultCapUSD || 600,
+              remainingFraction: 1,
+              remainingPct: 100,
+              tone: 'normal',
+              pillText: '7d ~100%',
+              compactPillText: '~100%',
+              lastExhaustion: null
+            };
+
+        if (reopenBtn) {
+          reopenBtn.hidden = !evalTeam.hidden;
+          if (evalTeam.hidden) reopenBtn.textContent = '团队配额';
+        }
+        if (panelOpenQuotaBtn) {
+          panelOpenQuotaBtn.hidden = false;
+          panelOpenQuotaBtn.textContent = '团队池';
+        }
+        if (ringWrap) ringWrap.hidden = false;
+        if (keyIcon) keyIcon.hidden = true;
+        badgeQuota.setAttribute('data-mode', 'team');
+        badgeQuota.setAttribute('data-ring', 'on');
+        badgeQuota.setAttribute('data-tone', evalTeam.tone || 'normal');
+        if (ringFill) {
+          const frac = typeof evalTeam.remainingFraction === 'number' ? evalTeam.remainingFraction : 0;
+          const usedLen = Math.max(0, Math.min(QUOTA_RING_CIRCUMFERENCE, frac * QUOTA_RING_CIRCUMFERENCE));
+          ringFill.setAttribute('stroke-dasharray', `${usedLen.toFixed(2)} ${QUOTA_RING_CIRCUMFERENCE.toFixed(2)}`);
+        }
+        const hotPending = isTeamHotReloadPendingRestart();
+        lastQuotaPillWideText = hotPending ? '团队池' : evalTeam.pillText;
+        lastQuotaPillCompactText = hotPending ? '团队' : evalTeam.compactPillText;
+        syncQuotaBadgeText();
+        badgeQuota.hidden = Boolean(evalTeam.hidden);
+
+        if (overQuotaBtn) {
+          overQuotaBtn.hidden = Boolean(evalTeam.hidden);
+          if (overQuotaLbl) overQuotaLbl.textContent = `团队池 (${teamProfile.displayDomain})`;
+          if (overQuotaVal) overQuotaVal.textContent = evalTeam.pillText;
+        }
+
+        const splitParts = [];
+        if (evalTeam.carbonSpentUSD > 0.004) splitParts.push(`Carbon $${evalTeam.carbonSpentUSD.toFixed(2)}`);
+        if (evalTeam.neonSpentUSD > 0.004) splitParts.push(`Neon $${evalTeam.neonSpentUSD.toFixed(2)}`);
+        if (evalTeam.otherSpentUSD > 0.004) splitParts.push(`其他 $${evalTeam.otherSpentUSD.toFixed(2)}`);
+        const splitText = splitParts.length > 0 ? splitParts.join(' · ') : '暂无新增调用';
+
+        tipEl?.setAttribute('data-quota-tone', evalTeam.tone || 'normal');
+        const restartNote = quotaHostState.apiKeyStatus?.restartMessage ? ' · 通道已变更（待重启生效）' : '';
+        if (evalTeam.configured && evalTeam.capUSD != null) {
+          const remSign = evalTeam.remainingUSD < 0 ? '-$' : '~$';
+          const remAbs = Math.abs(evalTeam.remainingUSD);
+          const remFmt = remAbs >= 100 ? remAbs.toFixed(0) : remAbs.toFixed(2);
+          const spentDesc = evalTeam.carbonWeight === 3
+            ? `3× 折算 $${evalTeam.weightedSpentUSD.toFixed(2)} / 原价 $${evalTeam.rawSpentUSD.toFixed(2)}`
+            : `近 7d 已用 $${evalTeam.rawSpentUSD.toFixed(2)}`;
+          setTooltipContent('quota', {
+            title: `团队配额池估算（${teamProfile.displayDomain}${teamProfile.tierName ? ` · ${teamProfile.tierName}` : ''}）`,
+            pct: `预估剩余 ${remSign}${remFmt}（~${evalTeam.remainingPct}% · ${spentDesc}）`,
+            detail: `基准池 $${evalTeam.capUSD.toFixed(0)} · Carbon ${evalTeam.carbonWeight}× · 构成：${splitText}${restartNote}`
+          });
+        } else {
+          setTooltipContent('quota', {
+            title: `团队近 7d 用量（${teamProfile.displayDomain}）`,
+            pct: `近 7 天累计 $${evalTeam.rawSpentUSD.toFixed(2)}`,
+            detail: `构成：${splitText} · 点击可设定周基准池上限${restartNote}`
+          });
+        }
+
+        if (pTitle) pTitle.textContent = '团队配额池估算';
+        if (pPill) {
+          pPill.textContent = teamProfile.displayDomain;
+          pPill.hidden = false;
+        }
+        if (pRefresh) {
+          pRefresh.hidden = false;
+          pRefresh.disabled = quotaHostState.busy;
+          pRefresh.textContent = quotaHostState.busy ? '刷新中' : '刷新';
+        }
+        if (viewSub) viewSub.hidden = true;
+        if (viewAk) viewAk.hidden = true;
+        if (viewTeam) viewTeam.hidden = false;
+
+        const tmRem = el('tm-stat-rem');
+        const tmSpentLbl = el('tm-stat-spent-lbl');
+        const tmSpent = el('tm-stat-spent');
+        const tmCap = el('tm-stat-cap');
+        const tmMeta = el('tm-breakdown-meta');
+        const tmExBar = el('tm-exhausted-bar');
+
+        if (evalTeam.configured && evalTeam.capUSD != null) {
+          const remAbs = Math.abs(evalTeam.remainingUSD);
+          const remFmt = remAbs >= 100 ? remAbs.toFixed(0) : remAbs.toFixed(2);
+          if (tmRem) {
+            tmRem.textContent = `${evalTeam.remainingUSD < 0 ? '-$' : '~$'}${remFmt}`;
+            tmRem.className = evalTeam.tone === 'danger'
+              ? 'key-stat-val ak-stats-val-danger'
+              : (evalTeam.tone === 'warn' ? 'key-stat-val ak-stats-val-warn' : 'key-stat-val');
+          }
+          if (tmCap) tmCap.textContent = `$${evalTeam.capUSD.toFixed(0)}`;
+        } else {
+          if (tmRem) {
+            tmRem.textContent = '仅计已用';
+            tmRem.className = 'key-stat-val';
+          }
+          if (tmCap) tmCap.textContent = '未设顶';
+        }
+        if (tmSpentLbl) {
+          tmSpentLbl.textContent = evalTeam.carbonWeight === 3 ? '3× 池折算' : '近 7d 已用';
+        }
+        if (tmSpent) {
+          const shownSpent = evalTeam.carbonWeight === 3 ? evalTeam.weightedSpentUSD : evalTeam.rawSpentUSD;
+          tmSpent.textContent = `$${shownSpent.toFixed(2)}`;
+        }
+        if (tmMeta) {
+          if (hotPending) {
+            tmMeta.textContent = '已升级至 v3.5.0，完整重启一次客户端后自动开启团队配额池独立记账。';
+          } else if (teamProfile.identityPending) {
+            tmMeta.textContent = '正在向宿主同步组织域名以绑定独立账本…';
+          } else {
+            const resetInfo = evalTeam.cycleResetAt && typeof formatResetTimeZh === 'function'
+              ? ` · 起算于 ${formatResetTimeZh(new Date(evalTeam.cycleResetAt).toISOString())}`
+              : '';
+            const rawCross = evalTeam.carbonWeight === 3 ? `（1× 原价 $${evalTeam.rawSpentUSD.toFixed(2)}）` : '';
+            tmMeta.textContent = `本轮构成：${splitText}${rawCross}${resetInfo}`;
+          }
+        }
+        const pendingDisable = Boolean(teamProfile.identityPending || hotPending);
+        for (const btnId of ['tm-save-btn', 'tm-reset-cycle-btn', 'tm-hide-btn', 'tm-weight-1', 'tm-weight-3']) {
+          const b = el(btnId);
+          if (b) b.disabled = pendingDisable;
+        }
+        if (tmExBar) {
+          const ex = evalTeam.lastExhaustion;
+          if (ex && ex.capturedAt) {
+            const exTime = typeof formatResetTimeZh === 'function'
+              ? formatResetTimeZh(new Date(ex.capturedAt).toISOString())
+              : ex.dateKey;
+            const exParts = [];
+            if (ex.carbonSpentUSD > 0.004) exParts.push(`Carbon $${ex.carbonSpentUSD.toFixed(2)}`);
+            if (ex.neonSpentUSD > 0.004) exParts.push(`Neon $${ex.neonSpentUSD.toFixed(2)}`);
+            if (ex.otherSpentUSD > 0.004) exParts.push(`其他 $${ex.otherSpentUSD.toFixed(2)}`);
+            tmExBar.textContent = `实测触顶留痕（${exTime || '近期'}）：1× 累计 $${ex.rawSpentUSD.toFixed(2)}${exParts.length ? `（${exParts.join(' · ')}）` : ''}`;
+            tmExBar.hidden = false;
+          } else {
+            tmExBar.textContent = '';
+            tmExBar.hidden = true;
+          }
+        }
+        el('tm-weight-1')?.setAttribute('data-active', String(evalTeam.carbonWeight !== 3));
+        el('tm-weight-3')?.setAttribute('data-active', String(evalTeam.carbonWeight === 3));
+
+        renderPendingRestartBanner();
+        renderChannelSwitcher();
+        return;
+      }
+
       const canShowChannelEntry = canUseChannelSwitcher() && (
         vaultState.encryptionAvailable ||
         vaultState.items.length > 0 ||
@@ -5068,6 +5560,7 @@
         if (pPill) pPill.hidden = true;
         if (pRefresh) pRefresh.hidden = false;
         if (viewSub) viewSub.hidden = false;
+        if (viewTeam) viewTeam.hidden = true;
         if (viewAk) viewAk.hidden = true;
         const listEl = el('quota-groups-list');
         if (listEl) {
@@ -5136,6 +5629,7 @@
       pRefresh.textContent = quotaHostState.busy ? '刷新中' : '刷新';
     }
     if (viewSub) viewSub.hidden = false;
+    if (viewTeam) viewTeam.hidden = true;
     if (viewAk) viewAk.hidden = true;
 
     const pQuota = el('panel-quota');
@@ -5231,15 +5725,19 @@
     if ('quotaSummary' in payload && (!payload.stale || payload.quotaSummary != null)) {
       quotaHostState.quotaSummary = payload.quotaSummary;
     }
-    if (payload.userTier) {
-      quotaHostState.userTier = payload.userTier;
-      ANTIGRAVITY_TOKEN_DATA.userTier = payload.userTier;
+    if ('userTier' in payload && (!payload.stale || payload.userTier != null)) {
+      quotaHostState.userTier = payload.userTier || null;
+      ANTIGRAVITY_TOKEN_DATA.userTier = payload.userTier || null;
+    }
+    if ('accountDomain' in payload && (!payload.stale || Boolean(payload.accountDomain))) {
+      quotaHostState.accountDomain = typeof payload.accountDomain === 'string' ? payload.accountDomain : '';
     }
     if (Array.isArray(payload.cascadeModelConfigs) && payload.cascadeModelConfigs.length > 0) {
       ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs = payload.cascadeModelConfigs;
     }
     reconcileActiveApiKeySpend();
     renderQuotaCapsuleAndPanel(true);
+    flushPendingTeamExhaustion();
     return true;
   }
 
@@ -5249,6 +5747,9 @@
     try {
       if (typeof window !== 'undefined' && typeof window.contextMeterAPI?.getQuotaStatus === 'function') {
         const res = await window.contextMeterAPI.getQuotaStatus(Boolean(force));
+        if (res?.teamLedgerSupported === true) {
+          quotaHostState.teamLedgerSupported = true;
+        }
         if (res?.ledgerStore && typeof res.ledgerStore === 'object') {
           adoptAuthoritativeLedgerStore(res.ledgerStore);
         }
@@ -5261,6 +5762,32 @@
         if (res?.ok) {
           const data = typeof res.json === 'string' ? JSON.parse(res.json) : res.data;
           if (data) {
+            const maybeManagedHotReload = res?.teamLedgerSupported !== true &&
+              !data.accountDomain &&
+              !quotaHostState.accountDomain &&
+              /\b(?:teams?|enterprise|workspace|business)\b|ws-gemini-teams/i.test(String(data.userTier?.id || data.userTier?.name || ''));
+            if (maybeManagedHotReload) {
+              try {
+                const csrf = window.__APP_CONFIG__?.csrfToken || '';
+                if (csrf && typeof fetch === 'function') {
+                  const usResp = await fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'Connect-Protocol-Version': '1',
+                      'x-codeium-csrf-token': csrf
+                    },
+                    body: '{}'
+                  });
+                  if (usResp.ok) {
+                    const usJson = await usResp.json();
+                    const rawEmail = String(usJson?.userStatus?.email || '').trim().toLowerCase();
+                    const at = rawEmail.lastIndexOf('@');
+                    if (at >= 0) data.accountDomain = rawEmail.slice(at + 1);
+                  }
+                }
+              } catch {}
+            }
             applyQuotaStatusPayload(data);
             quotaHostState.error = '';
             return;
@@ -5297,6 +5824,8 @@
           }
         } catch {}
         let quotaSummary = quotaHostState.quotaSummary;
+        let userTier = quotaHostState.userTier;
+        let accountDomain = quotaHostState.accountDomain;
         if (!apiKeyStatus.active) {
           const qResp = await fetch('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
             method: 'POST',
@@ -5307,8 +5836,27 @@
             const qJson = await qResp.json();
             quotaSummary = qJson?.response || qJson || null;
           }
+          if (!userTier || !accountDomain || force) {
+            try {
+              const uResp = await fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
+                method: 'POST',
+                headers,
+                body: '{}'
+              });
+              if (uResp.ok) {
+                const uJson = await uResp.json();
+                const us = uJson?.userStatus;
+                if (us?.userTier) {
+                  userTier = { id: us.userTier.id || '', name: us.userTier.name || '' };
+                }
+                const rawEmail = String(us?.email || '').trim().toLowerCase();
+                const at = rawEmail.lastIndexOf('@');
+                if (at >= 0) accountDomain = rawEmail.slice(at + 1);
+              }
+            } catch {}
+          }
         }
-        applyQuotaStatusPayload({ apiKeyStatus, quotaSummary });
+        applyQuotaStatusPayload({ apiKeyStatus, quotaSummary, userTier, accountDomain });
         quotaHostState.error = '';
       }
     } catch (e) {
@@ -6842,9 +7390,13 @@
         const dateKey = explicitDate || (prevEntry?.explicitDate ? prevEntry.dateKey : todayKey);
         seenKeys.add(stepKey);
         if (prevCount > 0 && absIdx >= prevCount) {
+          const rawRowTs = lastRetry?.createdAt || cm.createdAt || cm.chatStartMetadata?.createdAt || rows[i]?.createdAt || rows[i]?.timestamp || null;
+          const rowIso = typeof parseProtoTimestampIso === 'function' ? parseProtoTimestampIso(rawRowTs) : '';
+          const rowTsMs = rowIso ? Date.parse(rowIso) : 0;
           newlyObservedLiveRows.push({
             rid: canonicalRid,
             rawModel,
+            ...(Number.isFinite(rowTsMs) && rowTsMs > 0 ? { stepTimestampMs: Math.round(rowTsMs) } : {}),
             input: inp,
             cache: cac,
             output: out,
@@ -6860,6 +7412,8 @@
           state.sessionSteps.delete(key);
         }
       }
+      const prevLatestStatus = state.latest?.status || '';
+      const prevLatestStep = state.latest?.lastStepIndex ?? null;
       for (let i = rows.length - 1; i >= 0; i--) {
         const value = summarize(rows[i], {
           previousValidContext: state.latest,
@@ -6871,16 +7425,35 @@
         }
       }
       state.requestAt = Date.now(); state.requestError = '';
-      if (newlyObservedLiveRows.length > 0 && quotaHostState.apiKeyStatus?.active) {
+      const activeLocalLedger = Boolean(quotaHostState.apiKeyStatus?.active || isManagedTeamActiveNow());
+      if (newlyObservedLiveRows.length > 0 && activeLocalLedger) {
         void reportNewLiveApiKeyTurns(id, newlyObservedLiveRows);
       } else if (
         prevCount === 0 &&
         state.count > 0 &&
-        quotaHostState.apiKeyStatus?.active &&
+        activeLocalLedger &&
         Date.now() - lastHistorySync > 4000
       ) {
         lastHistorySync = Date.now();
         void syncTokenHistoryFromHost(false);
+      }
+      const stepTsMs = state.latest?.stepTimestampMs ?? null;
+      const isRecentStepTs = Number.isFinite(stepTsMs) && Math.abs(Date.now() - stepTsMs) <= 120000;
+      const isFreshFirstPollExhaustion = prevCount === 0 &&
+        state.count === 1 &&
+        (isRecentStepTs || (stepTsMs === null && state.routeIsFreshNewChat === true));
+      const isFreshLiveTransition = prevCount > 0 &&
+        (prevLatestStatus !== 'quota_exhausted' || state.latest?.lastStepIndex !== prevLatestStep);
+      const isFreshExhaustion = state.latest?.status === 'quota_exhausted' && (isFreshFirstPollExhaustion || isFreshLiveTransition);
+      if (isFreshExhaustion) {
+        if (isManagedTeamActiveNow()) {
+          pendingTeamExhaustion = null;
+          maybeRecordTeamExhaustionSnapshot(id, state.latest, Date.now());
+        } else if (!quotaHostState.loaded) {
+          pendingTeamExhaustion = { convId: id, summary: state.latest, observedAt: Date.now() };
+        }
+      } else if (pendingTeamExhaustion && pendingTeamExhaustion.convId === id && state.latest?.status !== 'quota_exhausted') {
+        pendingTeamExhaustion = null;
       }
       if (
         state.count > prevCount &&
@@ -6960,10 +7533,30 @@
   function tick() {
     const id = route();
     if (id !== state.route) {
+      const wasHome = state.hasInitializedRoute === true && !state.route;
+      const alreadyArchived = Boolean(id && ANTIGRAVITY_TOKEN_DATA.sessionRollups && ANTIGRAVITY_TOKEN_DATA.sessionRollups[id]);
       for (const controller of state.controllers) controller.abort(); state.controllers.clear(); state.generation++;
       state.sessionSteps.clear();
-      Object.assign(state, { route: id, count: 0, latest: null, requestAt: 0, requestError: '', requestBusy: false, requestNext: 0, scanBusy: false, scanNext: 0, scanError: '', scan: null }); toggle(false); hideContextTooltip(); renderFiles(null); render();
+      pendingTeamExhaustion = null;
+      Object.assign(state, {
+        hasInitializedRoute: true,
+        route: id,
+        routeIsFreshNewChat: Boolean(id && wasHome && !alreadyArchived),
+        count: 0,
+        latest: null,
+        requestAt: 0,
+        requestError: '',
+        requestBusy: false,
+        requestNext: 0,
+        scanBusy: false,
+        scanNext: 0,
+        scanError: '',
+        scan: null
+      });
+      toggle(false); hideContextTooltip(); renderFiles(null); render();
       void syncTokenHistoryFromHost(!legacyIpcDetected);
+    } else if (!state.hasInitializedRoute) {
+      state.hasInitializedRoute = true;
     }
     if (id && !state.requestBusy && Date.now() >= state.requestNext) void requestPoll(state.generation, id);
     if (id && !state.scanBusy && Date.now() >= state.scanNext) void scan(state.generation, id);

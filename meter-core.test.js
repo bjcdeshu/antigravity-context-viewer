@@ -2321,7 +2321,7 @@ test('v3.4.0: per-turn v3 API Key ledger prevents double-counting, excludes non-
     { rid: 'rid-neon', rawModel: 'MODEL_PLACEHOLDER_M532', input: 100000, cache: 0, output: 10000, dateKey: '2026-12-14' }
   ], [], '2026-12-14');
   assert.equal(liveExtracted.length, 1);
-  assert.deepEqual(liveExtracted[0], ['conv-1:rid-neon', '2026-12-14', 0.45]);
+  assert.deepEqual(liveExtracted[0], ['conv-1:rid-neon', '2026-12-14', 0.45, 'gemini-4-neon', 0.45]);
 
   // 3) Anchor at T0 with existing pre-anchor turn 'conv-1:pre-1' -> pre-anchor turn must NEVER bill
   const akA = { active: true, hasSavedKey: true, supported: true, savedKeyLength: 53, savedKeySuffix: '8g' };
@@ -2744,3 +2744,588 @@ test('v3.4.0: apikey-vault encrypts via OS adapter without plaintext leakage, re
 
 
 
+
+test('v3.5.0: Gemini Helium pricing, external provider exclusion, Team rolling 7d pool ledger, channel-switch isolation, Carbon 1x/3x weight, and exhaustion snapshot', () => {
+  const {
+    normalizeModelFamily,
+    isExternalProviderModel,
+    isGeminiApiKeyModel,
+    calculateTurnCost,
+    summarize,
+    resolveModelQuota,
+    resolveManagedTeamProfile,
+    normalizeApiKeyLedgerStore,
+    configureTeamLedgerSlot,
+    recordTeamExhaustionInStore,
+    reconcileApiKeyLedgerStore,
+    evaluateTeamQuotaPool
+  } = require('./meter-core');
+
+  // 1) Gemini Helium (M556..M559) & external provider guard
+  assert.equal(normalizeModelFamily('MODEL_PLACEHOLDER_M556'), 'gemini-helium');
+  assert.equal(normalizeModelFamily('MODEL_PLACEHOLDER_M559'), 'gemini-helium');
+  assert.equal(normalizeModelFamily('Gemini Helium (XHigh)'), 'gemini-helium');
+  const heliumTurn = calculateTurnCost({
+    rawModel: 'MODEL_PLACEHOLDER_M556',
+    input: 1_000_000,
+    cache: 2_000_000,
+    output: 100_000,
+    dateKey: '2026-12-19'
+  }, { pricingMode: 'actual' });
+  assert.equal(heliumTurn.modelKey, 'gemini-helium');
+  assert.equal(Number(heliumTurn.costUSD.toFixed(4)), Number((1.50 + 0.15 + 0.75).toFixed(4)));
+  assert.equal(resolveModelQuota('MODEL_PLACEHOLDER_M556', [
+    { label: 'Gemini Helium (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M556' }, quotaInfo: {} }
+  ])?.poolName, 'Gemini Helium 配额');
+
+  assert.equal(isExternalProviderModel('Gemini 4 Carbon · Devin (High)'), true);
+  assert.equal(isExternalProviderModel('GLM-5.4 · WorkBuddy'), true);
+  assert.equal(isExternalProviderModel('MODEL_EXT_DEVIN_1', [
+    { modelId: 'MODEL_EXT_DEVIN_1', label: 'Gemini 4 Carbon · Devin (High)' }
+  ]), true, 'Resolved display label must also trigger external provider exclusion');
+  assert.equal(isGeminiApiKeyModel('MODEL_EXT_DEVIN_1', [
+    { modelId: 'MODEL_EXT_DEVIN_1', label: 'Gemini 4 Carbon · Devin (High)' }
+  ]), false);
+  assert.equal(isExternalProviderModel('gemini-4-carbon-high'), false);
+  assert.equal(isGeminiApiKeyModel('Gemini 4 Carbon · Devin (High)'), false, 'External plugin models must not bill Google Gemini quota/key');
+  assert.equal(normalizeModelFamily('Gemini 4 Carbon · Devin (High)'), 'gemini-4-carbon', 'General cost estimation still maps family');
+
+  // 2) Managed Team profile detection
+  const teamQuotaSummary = {
+    groups: [
+      { displayName: 'Gemini Models', description: 'Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator.' },
+      { displayName: 'Third-Party Models', description: 'Not included in base quota.' }
+    ]
+  };
+  const tp = resolveManagedTeamProfile({
+    apiKeyStatus: { active: false },
+    quotaSummary: teamQuotaSummary,
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    accountDomain: 'admin@sorrelcraft.tech'
+  });
+  assert.equal(tp.active, true);
+  assert.equal(tp.slotId, 'team:sorrelcraft.tech');
+  assert.equal(tp.displayDomain, 'sorrelcraft.tech');
+  assert.equal(tp.defaultCapUSD, 600);
+
+  // Unidentified org (missing domain) marks identityPending and does NOT write to a shared team:workspace slot
+  const tpNoDomain = resolveManagedTeamProfile({
+    apiKeyStatus: { active: false },
+    quotaSummary: teamQuotaSummary,
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    accountDomain: ''
+  });
+  assert.equal(tpNoDomain.active, true);
+  assert.equal(tpNoDomain.identityPending, true);
+  assert.equal(tpNoDomain.slotId, '');
+  const pendingOrgRes = reconcileApiKeyLedgerStore(null, {
+    apiKeyStatus: { active: false },
+    teamProfile: tpNoDomain,
+    turns: [],
+    turnsReady: true,
+    snapshotComplete: true
+  });
+  assert.equal(pendingOrgRes.mutated, true);
+  assert.equal(pendingOrgRes.store.lastActiveMode, 'team:pending');
+  assert.deepEqual(pendingOrgRes.store.slots, {});
+
+  assert.equal(resolveManagedTeamProfile({
+    apiKeyStatus: { active: true },
+    quotaSummary: teamQuotaSummary,
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    accountDomain: 'admin@sorrelcraft.tech'
+  }).active, false);
+
+  // 3) Team slot baseline isolation, multi-model split, Carbon 1x vs 3x, and summaryOnly IPC parity
+  const preExistingTurns = [
+    ['c_old:r1', '2026-12-18', 25.0, 'gemini-4-carbon', 25.0]
+  ];
+  let store = reconcileApiKeyLedgerStore(null, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: preExistingTurns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-19',
+    nowMs: 1766110000000
+  }).store;
+  assert.equal(store.lastActiveMode, 'team:sorrelcraft.tech');
+  assert.equal(store.slots['team:sorrelcraft.tech'].rawSpentUSD, 0, 'Pre-switch turns must be excluded in baseline');
+
+  const day1Turns = [
+    ...preExistingTurns,
+    ['c_team:t1', '2026-12-19', 40.0, 'gemini-4-carbon', 40.0],
+    ['c_team:t2', '2026-12-19', 12.0, 'gemini-4-neon', 12.0],
+    ['c_team:t3', '2026-12-19', 3.0, 'gemini-helium', 3.0]
+  ];
+  store = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: day1Turns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-19'
+  }).store;
+
+  const ev1x = evaluateTeamQuotaPool(store.slots['team:sorrelcraft.tech'], tp);
+  assert.equal(ev1x.rawSpentUSD, 55);
+  assert.equal(ev1x.weightedSpentUSD, 55);
+  assert.equal(ev1x.carbonSpentUSD, 40);
+  assert.equal(ev1x.neonSpentUSD, 12);
+  assert.equal(ev1x.otherSpentUSD, 3);
+  assert.equal(ev1x.remainingUSD, 545);
+  assert.equal(ev1x.remainingPct, 91);
+  assert.equal(ev1x.pillText, '7d ~91%');
+
+  store = configureTeamLedgerSlot(store, {
+    slotId: tp.slotId,
+    carbonWeight: 3,
+    todayKey: '2026-12-19'
+  }).store;
+  const ev3x = evaluateTeamQuotaPool(store.slots[tp.slotId], tp);
+  assert.equal(ev3x.rawSpentUSD, 55);
+  assert.equal(ev3x.weightedSpentUSD, 135);
+  assert.equal(ev3x.remainingUSD, 465);
+  assert.equal(ev3x.pillText, '7d ~78%');
+
+  const ipcSummary = normalizeApiKeyLedgerStore({
+    lastActiveMode: store.lastActiveMode,
+    slots: {
+      [tp.slotId]: {
+        kind: 'team',
+        ledgerVersion: 3,
+        summaryOnly: true,
+        carbonWeight: 3,
+        warnRemainingPct: 20,
+        rawSpentUSD: 55,
+        carbonSpentUSD: 40,
+        neonSpentUSD: 12,
+        otherSpentUSD: 3,
+        weightedSpentUSD: 135,
+        spentUSD: 135,
+        billedTurnCount: 3,
+        hidden: false
+      }
+    }
+  });
+  assert.equal(evaluateTeamQuotaPool(ipcSummary.slots[tp.slotId], tp).weightedSpentUSD, 135);
+
+  // 4) Switch away to API Key (spends $30 on c_ak:k1), then switch back to Team -> $30 excluded, prior $55 Team kept!
+  store = configureTeamLedgerSlot(store, { slotId: tp.slotId, carbonWeight: 1, todayKey: '2026-12-19' }).store;
+  store = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: { active: true, savedKeyLength: 53, savedKeySuffix: '8g' },
+    turns: day1Turns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-20'
+  }).store;
+  const withAkTurn = [
+    ...day1Turns,
+    ['c_ak:k1', '2026-12-20', 30.0, 'gemini-4-carbon', 30.0]
+  ];
+  store = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: withAkTurn,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-20'
+  }).store;
+  assert.equal(store.slots[tp.slotId].rawSpentUSD, 55, 'Switching back to Team must keep prior Team turns and exclude away API Key turns');
+
+  // 5) Rolling 7-day window aging: on 2026-12-26 (minDate = 2026-12-20), 2026-12-19 turns age out
+  const day8Turns = [
+    ['c_team:t_new', '2026-12-25', 18.5, 'gemini-4-carbon', 18.5]
+  ];
+  store = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: day8Turns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26'
+  }).store;
+  assert.equal(store.slots[tp.slotId].rawSpentUSD, 18.5, 'Turns older than 7 calendar days must age out of Team rolling window');
+
+  // 6) Exhaustion snapshot (Gemini-only, first-of-cycle frozen), pending switch preservation on settings edit, deferred reset guard, hot-update merge, & cycle reset
+  const ignoredExtEx = recordTeamExhaustionInStore(store, {
+    slotId: tp.slotId,
+    model: 'Gemini 4 Carbon · Devin (High)',
+    todayKey: '2026-12-26',
+    nowMs: 1766709000000
+  });
+  assert.equal(ignoredExtEx.mutated, false, 'External model quota_exhausted must never record Team pool snapshot');
+
+  store = recordTeamExhaustionInStore(store, {
+    slotId: tp.slotId,
+    model: 'Gemini 4 Carbon (High)',
+    todayKey: '2026-12-26',
+    nowMs: 1766710000000
+  }).store;
+  assert.equal(store.slots[tp.slotId].lastExhaustion?.rawSpentUSD, 18.5);
+
+  // Subsequent exhaustion later in the same cycle does NOT overwrite the frozen first snapshot
+  const secondEx = recordTeamExhaustionInStore(store, {
+    slotId: tp.slotId,
+    model: 'Gemini 4 Neon (High)',
+    todayKey: '2026-12-26',
+    nowMs: 1766720000000
+  });
+  assert.equal(secondEx.mutated, false);
+  assert.equal(secondEx.store.slots[tp.slotId].lastExhaustion?.model, 'Gemini 4 Carbon (High)');
+
+  // Editing Team settings while returning from another channel before snapshot completes must NOT clobber lastActiveMode
+  const awayStore = { ...store, lastActiveMode: 'apikey:53:8g' };
+  const editedWhileAway = configureTeamLedgerSlot(awayStore, {
+    slotId: tp.slotId,
+    carbonWeight: 3,
+    isActiveSlot: true,
+    turnsReady: false,
+    todayKey: '2026-12-26'
+  }).store;
+  assert.equal(editedWhileAway.lastActiveMode, 'apikey:53:8g');
+
+  // Deferred reset when turnsReady is false refuses to create an incomplete pendingBaseline
+  const deferredReset = configureTeamLedgerSlot(store, {
+    slotId: tp.slotId,
+    resetCycle: true,
+    turnsReady: false,
+    todayKey: '2026-12-26'
+  });
+  assert.equal(deferredReset.deferred, true);
+  assert.equal(deferredReset.mutated, false);
+
+  // summarize() distinguishes ownRawModel from inherited previousValidContext.rawModel and parses stepTimestampMs
+  const modellessFailure = summarize(
+    { chatModel: { retryInfos: [{ error: 'RESOURCE_EXHAUSTED: quota exceeded' }] } },
+    { previousValidContext: { rawModel: 'gemini-4-carbon', actual: 12000, budget: 256000 } }
+  );
+  assert.equal(modellessFailure.status, 'quota_exhausted');
+  assert.equal(modellessFailure.rawModel, 'gemini-4-carbon');
+  assert.equal(modellessFailure.ownRawModel, '', 'Model-less failure must not fake ownRawModel from previousValidContext');
+
+  const tsIso = '2026-12-19T04:15:30.000Z';
+  const freshGeminiFailure = summarize({
+    chatModel: {
+      model: 'MODEL_PLACEHOLDER_M556',
+      createdAt: tsIso,
+      retryInfos: [{ error: 'RESOURCE_EXHAUSTED: quota exceeded' }]
+    }
+  });
+  assert.equal(freshGeminiFailure.status, 'quota_exhausted');
+  assert.equal(freshGeminiFailure.ownRawModel, 'MODEL_PLACEHOLDER_M556');
+  assert.equal(freshGeminiFailure.stepTimestampMs, Date.parse(tsIso));
+
+  store = configureTeamLedgerSlot(store, {
+    slotId: tp.slotId,
+    capCleared: true,
+    todayKey: '2026-12-26'
+  }).store;
+  const evUnanchored = evaluateTeamQuotaPool(store.slots[tp.slotId], tp);
+  assert.equal(evUnanchored.configured, false);
+  assert.equal(evUnanchored.pillText, '7d $18.50');
+
+  store = configureTeamLedgerSlot(store, {
+    slotId: tp.slotId,
+    capCleared: false,
+    weeklyCapUSD: 600,
+    resetCycle: true,
+    turns: day8Turns,
+    turnsReady: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766750000000
+  }).store;
+  assert.equal(store.slots[tp.slotId].rawSpentUSD, 0);
+  assert.equal(store.slots[tp.slotId].lastExhaustion, undefined);
+
+  // Pre-reset exhaustion (stepTimestampMs 45s BEFORE cycleResetAt) must never freeze the new cycle's snapshot
+  const preResetEx = recordTeamExhaustionInStore(store, {
+    slotId: tp.slotId,
+    model: 'Gemini 4 Carbon (High)',
+    stepTimestampMs: 1766750000000 - 45000,
+    todayKey: '2026-12-26',
+    nowMs: 1766750005000
+  });
+  assert.equal(preResetEx.mutated, false);
+  assert.equal(preResetEx.store.slots[tp.slotId].lastExhaustion, undefined);
+
+  // Org A -> unidentified Org B (identityPending) -> Org A must exclude Org B's turns on return
+  let orgStore = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: { active: false },
+    teamProfile: tpNoDomain,
+    turns: day8Turns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766751000000
+  }).store;
+  assert.equal(orgStore.lastActiveMode, 'team:pending');
+  const withOrgBTurns = [
+    ...day8Turns,
+    ['c_org_b:b1', '2026-12-26', 22.0, 'gemini-4-carbon', 22.0, 1766751500000]
+  ];
+  orgStore = reconcileApiKeyLedgerStore(orgStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: withOrgBTurns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766752000000
+  }).store;
+  assert.equal(orgStore.slots[tp.slotId].rawSpentUSD, 0, 'Unidentified org B turns must not leak into Team A on return');
+
+  // Delayed switch baseline (incomplete snapshot on return) must exclude pre-return away turns yet bill post-return background Team turns
+  let delayedStore = reconcileApiKeyLedgerStore(orgStore, {
+    apiKeyStatus: { active: true, savedKeyLength: 53, savedKeySuffix: '8g' },
+    turns: withOrgBTurns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766753000000
+  }).store;
+  delayedStore = reconcileApiKeyLedgerStore(delayedStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: withOrgBTurns,
+    turnsReady: true,
+    snapshotComplete: false,
+    deferredConvIds: ['c_def_away'],
+    todayKey: '2026-12-26',
+    nowMs: 1766754000000
+  }).store;
+  assert.equal(delayedStore.slots[tp.slotId].pendingSwitchBaseline, true);
+  const completedTurns = [
+    ...withOrgBTurns,
+    ['c_def_away:a1', '2026-12-26', 14.0, 'gemini-4-carbon', 14.0, 1766753500000],
+    ['c_bg_worker:w1', '2026-12-26', 9.5, 'gemini-4-neon', 9.5, 1766754500000]
+  ];
+  delayedStore = reconcileApiKeyLedgerStore(delayedStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: completedTurns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766755000000
+  }).store;
+  assert.equal(delayedStore.slots[tp.slotId].pendingSwitchBaseline, undefined);
+  assert.equal(delayedStore.slots[tp.slotId].rawSpentUSD, 9.5, 'Post-return background Team turn must be billed while pre-return deferred turn is excluded');
+
+  // Immediate switch where scan finishes AFTER quotaObservedAt (nowMs = 1766760000000) must still bill turns arriving during the scan (tsMs = 1766760200000)
+  let inScanStore = reconcileApiKeyLedgerStore(delayedStore, {
+    apiKeyStatus: { active: true, savedKeyLength: 53, savedKeySuffix: '8g' },
+    turns: completedTurns,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766759000000
+  }).store;
+  const turnsDuringScan = [
+    ...completedTurns,
+    ['c_in_scan:t1', '2026-12-26', 6.25, 'gemini-4-carbon', 6.25, 1766760200000]
+  ];
+  inScanStore = reconcileApiKeyLedgerStore(inScanStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: turnsDuringScan,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766760000000
+  }).store;
+  assert.equal(inScanStore.slots[tp.slotId].rawSpentUSD, 15.75, 'Turn arriving after quotaObservedAt during immediate scan must be billed');
+
+  // Newly created Team ledger sets slotCreatedAt (not cycleResetAt), and timestamp-less exhaustion observed before a real reset is rejected
+  const freshSlotStore = reconcileApiKeyLedgerStore(null, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766770000000
+  }).store;
+  assert.equal(freshSlotStore.slots[tp.slotId].cycleResetAt, undefined);
+  assert.equal(freshSlotStore.slots[tp.slotId].slotCreatedAt, 1766770000000);
+  const preCreationAccepted = recordTeamExhaustionInStore(freshSlotStore, {
+    slotId: tp.slotId,
+    model: 'gemini-4-carbon',
+    stepTimestampMs: 1766769999000,
+    todayKey: '2026-12-26',
+    nowMs: 1766770001000
+  });
+  assert.equal(preCreationAccepted.mutated, true, 'Newly created ledger must not drop buffered startup exhaustion observed just before slot creation');
+
+  const resetForObsTest = configureTeamLedgerSlot(freshSlotStore, {
+    slotId: tp.slotId,
+    resetCycle: true,
+    turns: [],
+    turnsReady: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766775000000
+  }).store;
+  const staleObsRejected = recordTeamExhaustionInStore(resetForObsTest, {
+    slotId: tp.slotId,
+    model: 'gemini-4-carbon',
+    observedAt: 1766774999000,
+    todayKey: '2026-12-26',
+    nowMs: 1766775001000
+  });
+  assert.equal(staleObsRejected.mutated, false, 'Timestamp-less exhaustion observed before reset must not cross reset boundary');
+
+  // Late-arriving background turn whose timestamp predates cycleResetAt (1766775000000) must be baselined, never billed to the new cycle
+  const afterLatePreResetTurn = reconcileApiKeyLedgerStore(resetForObsTest, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [
+      ['c_late_pre_reset:r1', '2026-12-26', 11.0, 'gemini-4-carbon', 11.0, 1766774998000],
+      ['c_post_reset:r2', '2026-12-26', 4.5, 'gemini-4-neon', 4.5, 1766775002000]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766775005000
+  }).store;
+  assert.equal(afterLatePreResetTurn.slots[tp.slotId].rawSpentUSD, 4.5, 'Late pre-reset turn must be excluded while post-reset turn is billed');
+
+  // Tentative timestamp-less live report reversed when authoritative history later supplies a pre-reset or pre-switch timestamp
+  let revStore = reconcileApiKeyLedgerStore(afterLatePreResetTurn, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [],
+    turnsReady: false,
+    liveTurns: [['c_rev:r1', '2026-12-26', 4.0, 'gemini-4-carbon', 4.0]],
+    todayKey: '2026-12-26',
+    nowMs: 1766775006000
+  }).store;
+  assert.equal(revStore.slots[tp.slotId].rawSpentUSD, 8.5);
+  revStore = reconcileApiKeyLedgerStore(revStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [
+      ['c_post_reset:r2', '2026-12-26', 4.5, 'gemini-4-neon', 4.5, 1766775002000],
+      ['c_rev:r1', '2026-12-26', 4.0, 'gemini-4-carbon', 4.0, 1766774997000]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766775007000
+  }).store;
+  assert.equal(revStore.slots[tp.slotId].rawSpentUSD, 4.5, 'Corrected pre-reset timestamp must reverse prior timestamp-less live charge');
+
+  // Late live report with pre-switch timestamp while switch baseline is pending must never be billed
+  let swStore = reconcileApiKeyLedgerStore(revStore, {
+    apiKeyStatus: { active: true, savedKeyLength: 53, savedKeySuffix: '8g' },
+    turns: [],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766776000000
+  }).store;
+  swStore = reconcileApiKeyLedgerStore(swStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [],
+    turnsReady: false,
+    snapshotComplete: false,
+    liveTurns: [['c_pre_sw_live:l1', '2026-12-26', 7.0, 'gemini-4-carbon', 7.0, 1766776500000]],
+    todayKey: '2026-12-26',
+    nowMs: 1766777000000
+  }).store;
+  assert.equal(swStore.slots[tp.slotId].rawSpentUSD, 4.5, 'Pre-switch live turn while baseline is pending must be rejected');
+
+  // Visit 1 tentative turn keeps Visit 1 cutoff across a second switch; partial baseline untimestamped turn bills once post-cutoff timestamp arrives; >256 tentative turns all reverse
+  let multiSwStore = reconcileApiKeyLedgerStore(null, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766780000000
+  }).store;
+  multiSwStore = reconcileApiKeyLedgerStore(multiSwStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [],
+    turnsReady: false,
+    liveTurns: [['c_v1:live1', '2026-12-26', 6.0, 'gemini-4-carbon', 6.0]],
+    todayKey: '2026-12-26',
+    nowMs: 1766780500000
+  }).store;
+  multiSwStore = reconcileApiKeyLedgerStore(multiSwStore, {
+    apiKeyStatus: { active: true, savedKeyLength: 53, savedKeySuffix: '8g' },
+    turns: [],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766781000000
+  }).store;
+  // Return to Team with partial snapshot containing untimestamped post-switch turn 'c_v2:post1'
+  multiSwStore = reconcileApiKeyLedgerStore(multiSwStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [['c_v2:post1', '2026-12-26', 8.0, 'gemini-4-neon', 8.0]],
+    turnsReady: true,
+    snapshotComplete: false,
+    deferredConvIds: ['c_def'],
+    todayKey: '2026-12-26',
+    nowMs: 1766782000000
+  }).store;
+  // Complete scan supplies: Visit 1 turn timestamp (1766780500000 > 1766780000000), Visit 2 post-switch timestamp (1766782500000 > 1766782000000), and late pre-Visit-2 turn (1766781500000 <= 1766782000000)
+  multiSwStore = reconcileApiKeyLedgerStore(multiSwStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [
+      ['c_v1:live1', '2026-12-26', 6.0, 'gemini-4-carbon', 6.0, 1766780500000],
+      ['c_v2:post1', '2026-12-26', 8.0, 'gemini-4-neon', 8.0, 1766782500000],
+      ['c_away_late:a9', '2026-12-26', 20.0, 'gemini-4-carbon', 20.0, 1766781500000]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766783000000
+  }).store;
+  assert.equal(multiSwStore.slots[tp.slotId].rawSpentUSD, 14.0, 'Visit 1 turn and Visit 2 post-cutoff turn must both bill while away turn is excluded');
+  // Late history arriving AFTER baseline completion with pre-switch timestamp must also be excluded
+  multiSwStore = reconcileApiKeyLedgerStore(multiSwStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [
+      ['c_v1:live1', '2026-12-26', 6.0, 'gemini-4-carbon', 6.0, 1766780500000],
+      ['c_v2:post1', '2026-12-26', 8.0, 'gemini-4-neon', 8.0, 1766782500000],
+      ['c_away_very_late:a10', '2026-12-26', 15.0, 'gemini-4-carbon', 15.0, 1766781800000]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766784000000
+  }).store;
+  assert.equal(multiSwStore.slots[tp.slotId].rawSpentUSD, 14.0, 'Late pre-switch history turn must not bill');
+
+  // 300 (>256) timestamp-less live turns all carry per-turn minValidTs across normalization and all reverse when pre-cutoff timestamps arrive
+  const bulkLive = Array.from({ length: 300 }, (_, idx) => [`c_bulk:r${idx}`, '2026-12-26', 1.0, 'gemini-4-carbon', 1.0]);
+  let bulkStore = reconcileApiKeyLedgerStore(multiSwStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [],
+    turnsReady: false,
+    liveTurns: bulkLive,
+    todayKey: '2026-12-26',
+    nowMs: 1766784500000
+  }).store;
+  bulkStore = normalizeApiKeyLedgerStore(JSON.parse(JSON.stringify(bulkStore)));
+  assert.equal(bulkStore.slots[tp.slotId].rawSpentUSD, 314.0);
+  const bulkPreSwitchHistory = bulkLive.map(row => [...row, 1766781900000]);
+  bulkStore = reconcileApiKeyLedgerStore(bulkStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: bulkPreSwitchHistory,
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-26',
+    nowMs: 1766785000000
+  }).store;
+  assert.equal(bulkStore.slots[tp.slotId].rawSpentUSD, 14.0, 'All 300 pre-cutoff tentative turns must reverse without any 256-entry truncation');
+});

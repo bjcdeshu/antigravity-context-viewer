@@ -1,3 +1,21 @@
+# Release Notes — v3.5.0
+
+## Antigravity Context & Token Viewer v3.5.0
+
+### Highlights
+1. **顶栏第 3 槽升级为「一槽三态」，新增商业版 Team / Workspace 组织共享池本地监测**
+   - 针对 `Gemini Team Standard` / `Team Premium` 等商业与工作区账号上游 `RetrieveUserQuotaSummary` 不暴露百分比与重置时间的问题，自动结合 `GetUserStatus` 档位与邮箱组织后缀（如 `team:sorrelcraft.tech`）独立建槽，按滚动近 7 天窗口与唯一轮次去重实时追踪团队配额池水位，顶栏呈现与个人订阅完全同构的 `14×14` 圆环与 `7d ~XX%` 估算水位（清空周基准池上限时自动退化为 `7d $XX` 纯记账模式）。
+   - 支持跨通道（个人订阅 ⇄ API Key ⇄ Team 组织池）来回切换零串账：切出期间其他通道产生的轮次在切回时自动纳入隔离基线，同时完整保留本组织池近 7 天内的历史有效轮次并随窗口自然过期。
+
+2. **内置 `Carbon 1× / 3×` 池权重切换与 `quota_exhausted` 实测触顶自动留痕**
+   - 面板内置分模型消费构成明细（`Carbon` / `Neon` / 其他 Gemini）与 `Carbon 池权重（1× 实测默认 | 3× 保守折算）` 一键切换，支持一键「重置本轮」定锚新周期及「顶栏隐藏 / 唤回」。
+   - 当活动团队会话首次触发宿主 `quota_exhausted`（配额耗尽）时，自动在面板定格保存本轮累计消费与分模型快照，方便零损耗标定真实池深。
+
+3. **适配 Antigravity `v2.42.0` 新增 `Gemini Helium` 模型与外部插件网关模型隔离**
+   - 补齐 `Gemini Helium`（`MODEL_PLACEHOLDER_M556`–`M559`，`$1.50 / $0.075 / $7.50`）全链路模型识别与计价；同时在 API Key 与 Team 配额账本中自动过滤 `· Devin` / `· WorkBuddy` / `· mumo` 等外部插件路由模型，防止外部通道流量误扣官方配额池。
+
+---
+
 # Release Notes — v3.4.0
 
 ## Antigravity Context & Token Viewer v3.4.0

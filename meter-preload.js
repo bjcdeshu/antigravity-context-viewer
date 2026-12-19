@@ -24,6 +24,8 @@ try {
         getApiKeyLedgers: () => ipcRenderer.invoke('context-meter:apikey-ledger', 'get'),
         saveApiKeyLedgers: store => ipcRenderer.invoke('context-meter:apikey-ledger', 'set', store),
         anchorApiKeyLedger: payload => ipcRenderer.invoke('context-meter:apikey-ledger', 'anchor', payload),
+        configureTeamLedger: payload => ipcRenderer.invoke('context-meter:apikey-ledger', 'configure-team', payload),
+        recordTeamExhausted: payload => ipcRenderer.invoke('context-meter:apikey-ledger', 'record-team-exhausted', payload),
         clearApiKeyLedger: slotId => ipcRenderer.invoke('context-meter:apikey-ledger', 'clear', { slotId }),
         setApiKeyLedgerHidden: (slotId, hidden) => ipcRenderer.invoke('context-meter:apikey-ledger', 'set-hidden', { slotId, hidden: Boolean(hidden) }),
         reportLiveGeminiTurns: (convId, rows) => ipcRenderer.invoke('context-meter:apikey-ledger', 'report-live-turns', { convId, rows }),

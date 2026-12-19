@@ -25,7 +25,11 @@ const {
   empty,
   measure,
   normalizeModelFamily,
+  resolveModelDisplayLabel,
+  isExternalProviderModel,
   isGeminiApiKeyModel,
+  sanitizeAccountDomain,
+  parseProtoTimestampIso,
   shiftLocalYmd,
   calculateTurnCost
 } = require('./meter-core');
@@ -455,8 +459,15 @@ async function collectQuotaStatusAsync(origin, options = {}) {
     throw authErr;
   }
 
+  const sameToken = Boolean(cached && cached.csrfToken && cached.csrfToken === token);
+  const sameIdentity = !hostMeta || (
+    (cached?.payload?.accountDomain || '') === (hostMeta.accountDomain || '') &&
+    (cached?.payload?.userTier?.id || '') === (hostMeta.userTier?.id || '')
+  );
+  const canReuseSameSessionCache = Boolean(sameToken && sameIdentity);
+
   let degraded = false;
-  let apiKeyStatus = cached?.payload?.apiKeyStatus
+  let apiKeyStatus = (canReuseSameSessionCache && cached?.payload?.apiKeyStatus)
     ? { ...cached.payload.apiKeyStatus }
     : {
         active: false,
@@ -497,7 +508,7 @@ async function collectQuotaStatusAsync(origin, options = {}) {
       };
     } else {
       degraded = true;
-      if (!cached?.payload?.apiKeyStatus) {
+      if (!(canReuseSameSessionCache && cached?.payload?.apiKeyStatus)) {
         apiKeyStatus = { ...apiKeyStatus, statusUnknown: true };
       }
     }
@@ -513,8 +524,12 @@ async function collectQuotaStatusAsync(origin, options = {}) {
         quotaStatusByOrigin.delete(origin);
         throw qErr;
       }
-      if (!qErr || qErr.statusCode !== 404) degraded = true;
-      quotaSummary = cached?.payload?.quotaSummary || null;
+      if (qErr && qErr.statusCode === 404) {
+        quotaSummary = null;
+      } else {
+        degraded = true;
+        quotaSummary = canReuseSameSessionCache ? (cached?.payload?.quotaSummary || null) : null;
+      }
     }
   }
 
@@ -523,8 +538,9 @@ async function collectQuotaStatusAsync(origin, options = {}) {
     stale: degraded,
     apiKeyStatus,
     quotaSummary,
-    userTier: hostMeta?.userTier || cached?.payload?.userTier || null,
-    cascadeModelConfigs: (hostMeta?.cascadeModelConfigs?.length ? hostMeta.cascadeModelConfigs : cached?.payload?.cascadeModelConfigs) || []
+    userTier: hostMeta ? hostMeta.userTier : (canReuseSameSessionCache ? (cached?.payload?.userTier || null) : null),
+    accountDomain: hostMeta ? (hostMeta.accountDomain || '') : (canReuseSameSessionCache ? (cached?.payload?.accountDomain || '') : ''),
+    cascadeModelConfigs: (hostMeta?.cascadeModelConfigs?.length ? hostMeta.cascadeModelConfigs : (canReuseSameSessionCache ? cached?.payload?.cascadeModelConfigs : null)) || []
   };
   if (!degraded) {
     setBoundedMap(quotaStatusByOrigin, origin, { at: Date.now(), csrfToken: token, payload }, 8);
@@ -604,7 +620,7 @@ function extractRecentGeminiTurnsFromAttrCache(attrCache, lookbackDays = 7, toda
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (!Array.isArray(it) || it.length < 6) continue;
-      const [rid, rawOrKey, dateKey, inpRaw, cacRaw, outRaw] = it;
+      const [rid, rawOrKey, dateKey, inpRaw, cacRaw, outRaw, tsRaw] = it;
       const dk = typeof dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateKey) ? dateKey : '';
       if (!dk || dk < cutoffDate) continue;
       const dedup = canonicalizeTurnRid(rid, convId, i, dk);
@@ -615,12 +631,21 @@ function extractRecentGeminiTurnsFromAttrCache(attrCache, lookbackDays = 7, toda
       const cac = Math.max(0, Number(cacRaw) || 0);
       const out = Math.max(0, Number(outRaw) || 0);
       if (inp + cac + out <= 0) continue;
-      const calc = calculateTurnCost(
+      const actualCalc = calculateTurnCost(
         { rawModel: rawOrKey, input: inp, cache: cac, output: out, dateKey: dk },
         { pricingMode: 'actual', cascadeModelConfigs: configs }
       );
-      if (calc.costUSD >= 0) {
-        turns.push([`${convId}:${dedup}`, dk, calc.costUSD]);
+      const stdCalc = calculateTurnCost(
+        { rawModel: rawOrKey, input: inp, cache: cac, output: out, dateKey: dk },
+        { pricingMode: 'standard', cascadeModelConfigs: configs }
+      );
+      if (actualCalc.costUSD >= 0) {
+        const tsMs = Number(tsRaw) > 0 ? Math.round(Number(tsRaw)) : 0;
+        turns.push(
+          tsMs > 0
+            ? [`${convId}:${dedup}`, dk, actualCalc.costUSD, stdCalc.modelKey || '', stdCalc.costUSD, tsMs]
+            : [`${convId}:${dedup}`, dk, actualCalc.costUSD, stdCalc.modelKey || '', stdCalc.costUSD]
+        );
       }
     }
   }
@@ -646,12 +671,21 @@ function extractGeminiTurnsFromLiveRows(convId, liveRows, cascadeModelConfigs = 
     const outTok = Math.max(0, Number(row.output) || 0);
     if (inp + cac + outTok <= 0) continue;
     const dk = /^\d{4}-\d{2}-\d{2}$/.test(String(row.dateKey || '')) ? String(row.dateKey) : todayKey;
-    const calc = calculateTurnCost(
+    const actualCalc = calculateTurnCost(
       { rawModel, input: inp, cache: cac, output: outTok, dateKey: dk },
       { pricingMode: 'actual', cascadeModelConfigs: configs }
     );
-    if (calc.costUSD >= 0) {
-      out.push([`${convId}:${rid}`, dk, calc.costUSD]);
+    const stdCalc = calculateTurnCost(
+      { rawModel, input: inp, cache: cac, output: outTok, dateKey: dk },
+      { pricingMode: 'standard', cascadeModelConfigs: configs }
+    );
+    if (actualCalc.costUSD >= 0) {
+      const tsMs = Number(row.stepTimestampMs) > 0 ? Math.round(Number(row.stepTimestampMs)) : 0;
+      out.push(
+        tsMs > 0
+          ? [`${convId}:${rid}`, dk, actualCalc.costUSD, stdCalc.modelKey || '', stdCalc.costUSD, tsMs]
+          : [`${convId}:${rid}`, dk, actualCalc.costUSD, stdCalc.modelKey || '', stdCalc.costUSD]
+      );
     }
   }
   return out;
@@ -679,13 +713,16 @@ async function fetchHostUserMeta(origin, force = false, csrfHint = '') {
       token = JSON.parse(match[1]).csrfToken;
     }
     if (!token) return null;
-    let userTier = cached?.userTier || null;
-    let cascadeModelConfigs = cached?.cascadeModelConfigs || [];
+    const sameTokenAsCache = Boolean(cached && cached.csrfToken === token);
+    let userTier = sameTokenAsCache ? (cached?.userTier || null) : null;
+    let accountDomain = sameTokenAsCache ? (cached?.accountDomain || '') : '';
+    let cascadeModelConfigs = sameTokenAsCache ? (cached?.cascadeModelConfigs || []) : [];
     try {
       const statusRes = await request(origin, 'GetUserStatus', {}, token);
       const us = statusRes?.userStatus;
-      if (us?.userTier) {
-        userTier = { id: us.userTier.id || '', name: us.userTier.name || '' };
+      if (us && typeof us === 'object') {
+        userTier = us.userTier ? { id: us.userTier.id || '', name: us.userTier.name || '' } : null;
+        accountDomain = (typeof us.email === 'string' && us.email) ? sanitizeAccountDomain(us.email) : '';
       }
       const cfgs = us?.cascadeModelConfigData?.clientModelConfigs;
       if (Array.isArray(cfgs) && cfgs.length > 0) {
@@ -703,7 +740,7 @@ async function fetchHostUserMeta(origin, force = false, csrfHint = '') {
         throw statusErr;
       }
     }
-    const entry = { origin, at: Date.now(), csrfToken: token, userTier, cascadeModelConfigs };
+    const entry = { origin, at: Date.now(), csrfToken: token, userTier, accountDomain, cascadeModelConfigs };
     setBoundedMap(hostMetaByOrigin, origin, entry, 8);
     return entry;
   } catch (err) {
@@ -1797,6 +1834,7 @@ function createConvMetaRecord(entry, dates, relKey = '') {
     fallbackDateKey,
     firstPrompt,
     hasHostTranscript: isHostBrainRelKey(relKey),
+    relKeys: relKey ? [relKey] : [],
     _entries: rawEntries,
     get plannerSteps() {
       if (!expandedPs) {
@@ -1831,6 +1869,7 @@ function createConvMetaRecord(entry, dates, relKey = '') {
       rawEntries.push(nextEntry);
       rec.size += nextEntry.s;
       rec.mtimeMs = Math.max(rec.mtimeMs, Math.round(nextEntry.m));
+      if (nextRelKey && !rec.relKeys.includes(nextRelKey)) rec.relKeys.push(nextRelKey);
       if (isHostBrainRelKey(nextRelKey)) rec.hasHostTranscript = true;
       const nTailFb = nextEntry.t && nextEntry.t.fb >= 0 ? dates[nextEntry.t.fb] : '';
       const nCommFb = nextEntry.fb >= 0 ? dates[nextEntry.fb] : '';
@@ -2650,6 +2689,118 @@ function matchPlannerStepsDates(usageTuples, plannerSteps, stepDates, fallbackDa
     } else {
       const approxIdx = Math.min(pLen - 1, Math.max(cursor, Math.floor((i / Math.max(1, usageTuples.length)) * pLen)));
       results[i] = plannerSteps[Math.min(pLen - 1, approxIdx)][3] || fallbackDateKey;
+    }
+  }
+  return results;
+}
+
+function extractTranscriptStepTimestampsMs(agDir, convId, relKeys = []) {
+  const candidates = Array.isArray(relKeys) && relKeys.length > 0
+    ? relKeys.map(rk => path.join(agDir, rk))
+    : [path.join(agDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')];
+  const out = [];
+  for (const fp of candidates) {
+    try {
+      const st = fs.statSync(fp);
+      if (!st.isFile() || st.size <= 0 || st.size > 32 * 1024 * 1024) continue;
+      const lines = fs.readFileSync(fp, 'utf8').split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const parsed = parsePlannerStepLine(lines[i]);
+        if (!parsed) continue;
+        const ms = parsed.createdAt ? Date.parse(parsed.createdAt) : 0;
+        let stepIndex = null;
+        try {
+          const idxMatch = lines[i].match(/"step_index"\s*:\s*(\d+)/) || lines[i].match(/"stepIndex"\s*:\s*(\d+)/);
+          if (idxMatch) stepIndex = Number(idxMatch[1]);
+        } catch {}
+        // Always emit every planner step in order (with 0 when createdAt is missing)
+        // so a missing timestamp on step N never shifts step N+1's timestamp onto step N.
+        out.push([
+          parsed.input,
+          parsed.cache,
+          parsed.output,
+          Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0,
+          stepIndex
+        ]);
+      }
+    } catch {}
+  }
+  return out;
+}
+
+function matchPlannerStepsTimestamps(usageTuples, stepTsPairs) {
+  const results = new Array(usageTuples.length).fill(0);
+  const pLen = Array.isArray(stepTsPairs) ? stepTsPairs.length : 0;
+  if (pLen === 0) return results;
+  const consumed = new Uint8Array(pLen);
+  let cursor = 0;
+  const tupleSigCounts = new Map();
+  const stepSigCounts = new Map();
+  if (pLen !== usageTuples.length) {
+    for (let i = 0; i < usageTuples.length; i++) {
+      const sig = `${usageTuples[i].inp}:${usageTuples[i].cac}:${usageTuples[i].out}`;
+      tupleSigCounts.set(sig, (tupleSigCounts.get(sig) || 0) + 1);
+    }
+    for (let j = 0; j < pLen; j++) {
+      const sig = `${stepTsPairs[j][0]}:${stepTsPairs[j][1]}:${stepTsPairs[j][2]}`;
+      stepSigCounts.set(sig, (stepSigCounts.get(sig) || 0) + 1);
+    }
+  }
+  const stepCompatible = (u, stepIdx) => {
+    const explicit = Array.isArray(u.stepIndices)
+      ? u.stepIndices.map(Number).filter(Number.isFinite)
+      : [];
+    if (stepIdx !== null && stepIdx !== undefined && explicit.length > 0) {
+      return explicit.includes(stepIdx);
+    }
+    if (pLen !== usageTuples.length) {
+      const sig = `${u.inp}:${u.cac}:${u.out}`;
+      if ((tupleSigCounts.get(sig) || 0) !== (stepSigCounts.get(sig) || 0)) return false;
+    }
+    return true;
+  };
+  for (let i = 0; i < usageTuples.length; i++) {
+    const u = usageTuples[i];
+    const { inp, cac, out } = u;
+    const uSteps = Array.isArray(u.stepIndices)
+      ? u.stepIndices.map(Number).filter(Number.isFinite)
+      : [];
+    let matchedIdx = -1;
+    // Pass 1: exact stepIndex + usage match anywhere
+    if (uSteps.length > 0) {
+      for (let j = 0; j < pLen; j++) {
+        if (!consumed[j] && stepTsPairs[j][4] !== null && uSteps.includes(stepTsPairs[j][4]) &&
+            stepTsPairs[j][0] === inp && stepTsPairs[j][1] === cac && stepTsPairs[j][2] === out) {
+          matchedIdx = j;
+          break;
+        }
+      }
+    }
+    // Pass 2: ordered usage match when stepIndex is absent/compatible
+    if (matchedIdx < 0) {
+      const nearEnd = Math.min(pLen, cursor + 16);
+      for (let j = cursor; j < nearEnd; j++) {
+        if (!consumed[j] && stepCompatible(u, stepTsPairs[j][4]) &&
+            stepTsPairs[j][0] === inp && stepTsPairs[j][1] === cac && stepTsPairs[j][2] === out) {
+          matchedIdx = j;
+          break;
+        }
+      }
+    }
+    if (matchedIdx < 0) {
+      const backStart = Math.max(0, cursor - 4);
+      for (let j = backStart; j < pLen; j++) {
+        if (!consumed[j] && stepCompatible(u, stepTsPairs[j][4]) &&
+            stepTsPairs[j][0] === inp && stepTsPairs[j][1] === cac && stepTsPairs[j][2] === out) {
+          matchedIdx = j;
+          break;
+        }
+      }
+    }
+    if (matchedIdx >= 0) {
+      consumed[matchedIdx] = 1;
+      if (matchedIdx >= cursor) cursor = matchedIdx + 1;
+      results[i] = stepTsPairs[matchedIdx][3] || 0;
     }
   }
   return results;
@@ -3549,6 +3700,17 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
               generatorMetadataOffset: 0,
               includeMessages: false
             }, hostMeta.csrfToken);
+            const prevEntry = attrCache.conversations[convId];
+            const prevTsByRid = new Map();
+            if (Array.isArray(prevEntry?.items)) {
+              for (let pi = 0; pi < prevEntry.items.length; pi++) {
+                const pit = prevEntry.items[pi];
+                if (!Array.isArray(pit) || pit.length < 3) continue;
+                const pKey = canonicalizeTurnRid(pit[0], convId, pi, String(pit[2] || ''));
+                const pts = Number(pit[6]) > 0 ? Math.round(Number(pit[6])) : 0;
+                if (pKey && pts > 0 && !prevTsByRid.has(pKey)) prevTsByRid.set(pKey, pts);
+              }
+            }
             const usageTuples = [];
             const metaRows = Array.isArray(res?.generatorMetadata) ? res.generatorMetadata : [];
             for (let r = 0; r < metaRows.length; r++) {
@@ -3565,13 +3727,20 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
 
               const rid = String(u.responseId || u.messageId || `idx:${r}:${(g.stepIndices || []).join(',')}`);
               const rawModel = String(cm.modelDisplayName || cm.responseModel || u.responseModel || u.model || cm.model || '');
-              const modelKey = normalizeModelFamily(rawModel, attrCache.cascadeModelConfigs) || rawModel || 'unattributed';
+              const external = isExternalProviderModel(rawModel, attrCache.cascadeModelConfigs);
+              const modelKey = external
+                ? (resolveModelDisplayLabel(rawModel, attrCache.cascadeModelConfigs) || rawModel)
+                : (normalizeModelFamily(rawModel, attrCache.cascadeModelConfigs) || rawModel || 'unattributed');
+              const rawStepTs = lastRetry?.createdAt || cm.createdAt || cm.chatStartMetadata?.createdAt || g?.createdAt || g?.timestamp || null;
+              const stepIso = typeof parseProtoTimestampIso === 'function' ? parseProtoTimestampIso(rawStepTs) : '';
+              const parsedTsMs = stepIso ? Date.parse(stepIso) : 0;
               usageTuples.push({
                 rid,
                 modelKey,
                 inp,
                 cac,
                 out,
+                tsMs: Number.isFinite(parsedTsMs) && parsedTsMs > 0 ? Math.round(parsedTsMs) : 0,
                 stepIndices: g.stepIndices,
                 startStepIndex: cm.chatStartMetadata?.startStepIndex
               });
@@ -3582,7 +3751,24 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
               tMeta.stepDates,
               tMeta.fallbackDateKey
             );
-            const items = usageTuples.map((u, idx) => [u.rid, u.modelKey, matchedDates[idx], u.inp, u.cac, u.out]);
+            const needsTranscriptStepTs = usageTuples.some((u, idx) => {
+              if (u.tsMs > 0) return false;
+              const cRid = canonicalizeTurnRid(u.rid, convId, idx, matchedDates[idx]);
+              return !prevTsByRid.has(cRid);
+            });
+            const matchedStepTs = needsTranscriptStepTs
+              ? matchPlannerStepsTimestamps(usageTuples, extractTranscriptStepTimestampsMs(scanCtx.agDir, convId, tMeta.relKeys))
+              : null;
+            const items = usageTuples.map((u, idx) => {
+              const dk = matchedDates[idx];
+              const cRid = canonicalizeTurnRid(u.rid, convId, idx, dk);
+              const resolvedTs = u.tsMs > 0
+                ? u.tsMs
+                : (prevTsByRid.get(cRid) || (matchedStepTs ? matchedStepTs[idx] : 0));
+              return resolvedTs > 0
+                ? [u.rid, u.modelKey, dk, u.inp, u.cac, u.out, resolvedTs]
+                : [u.rid, u.modelKey, dk, u.inp, u.cac, u.out];
+            });
             if (items.length > 0) {
               attrCache.conversations[convId] = {
                 tSize: tMeta.size,
@@ -3646,11 +3832,13 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
   }
 
   const out = finalizeTokenHistoryOutput(scanCtx, attrCache);
-  const recentGemini = extractRecentGeminiTurnsFromAttrCache(attrCache, 7);
+  const recentGemini = extractRecentGeminiTurnsFromAttrCache(attrCache, 8);
   return {
     json: JSON.stringify(out),
     hasModels: Boolean(out.hasModelAttribution),
     attrIncomplete,
+    liveRescanCompleted,
+    deferredConvIds: liveRescanCompleted ? Array.from(deferredConvIds) : null,
     recentGeminiTurns: recentGemini.turns,
     cascadeModelConfigs: attrCache.cascadeModelConfigs || [],
     stats: scanCtx.stats
@@ -3676,6 +3864,8 @@ if (IS_COLLECTOR_WORKER && parentPort) {
             json: res.json,
             hasModels: res.hasModels,
             attrIncomplete: Boolean(res.attrIncomplete),
+            liveRescanCompleted: Boolean(res.liveRescanCompleted),
+            deferredConvIds: Array.isArray(res.deferredConvIds) ? res.deferredConvIds : null,
             recentGeminiTurns: res.recentGeminiTurns || [],
             cascadeModelConfigs: res.cascadeModelConfigs || [],
             stats: res.stats
@@ -3935,6 +4125,9 @@ async function shutdownCollectorWorker() {
 // ============================================================================
 // Public Async Entrypoints (Worker First + Non-Blocking Async Fallback)
 // ============================================================================
+let collectorHistoryCacheSeq = 0;
+let appliedCollectorHistoryCacheSeq = 0;
+
 async function collectTokenHistoryJsonAsync(options = {}) {
   const home = options.homeDir || process.env.USERPROFILE || os.homedir();
   const origin = options.origin || '';
@@ -3951,6 +4144,8 @@ async function collectTokenHistoryJsonAsync(options = {}) {
       recentGeminiTurns: cachedTokenHistoryEntry.recentGeminiTurns || [],
       cascadeModelConfigs: cachedTokenHistoryEntry.cascadeModelConfigs || [],
       attrIncomplete: Boolean(cachedTokenHistoryEntry.attrIncomplete),
+      liveRescanCompleted: Boolean(cachedTokenHistoryEntry.liveRescanCompleted),
+      deferredConvIds: Array.isArray(cachedTokenHistoryEntry.deferredConvIds) ? cachedTokenHistoryEntry.deferredConvIds : null,
       stats: { mode: 'memory-cache', sweep: 'none', scanMs: 0, indexLoadMs: 0, filesHit: 0, filesTail: 0, filesFull: 0, bytesRead: 0 }
     };
   }
@@ -3958,6 +4153,7 @@ async function collectTokenHistoryJsonAsync(options = {}) {
     return activeHistoryJobPromise;
   }
 
+  const myCollectorSeq = ++collectorHistoryCacheSeq;
   const run = (async () => {
     if (canUseCollectorWorker(options)) {
       try {
@@ -3980,21 +4176,29 @@ async function collectTokenHistoryJsonAsync(options = {}) {
           throw wErr;
         }
         lastScanStats = msg.stats || null;
-        cachedTokenHistoryEntry = {
+        const entryOut = {
           home,
           at: Date.now(),
           hasModels: Boolean(msg.hasModels),
           attrIncomplete: Boolean(msg.attrIncomplete),
+          liveRescanCompleted: Boolean(msg.liveRescanCompleted),
+          deferredConvIds: Array.isArray(msg.deferredConvIds) ? msg.deferredConvIds : null,
           recentGeminiTurns: Array.isArray(msg.recentGeminiTurns) ? msg.recentGeminiTurns : [],
           cascadeModelConfigs: Array.isArray(msg.cascadeModelConfigs) ? msg.cascadeModelConfigs : [],
           json: msg.json,
           obj: null
         };
+        if (myCollectorSeq >= appliedCollectorHistoryCacheSeq) {
+          appliedCollectorHistoryCacheSeq = myCollectorSeq;
+          cachedTokenHistoryEntry = entryOut;
+        }
         return {
           json: msg.json,
-          recentGeminiTurns: cachedTokenHistoryEntry.recentGeminiTurns,
-          cascadeModelConfigs: cachedTokenHistoryEntry.cascadeModelConfigs,
-          attrIncomplete: cachedTokenHistoryEntry.attrIncomplete,
+          recentGeminiTurns: entryOut.recentGeminiTurns,
+          cascadeModelConfigs: entryOut.cascadeModelConfigs,
+          attrIncomplete: entryOut.attrIncomplete,
+          liveRescanCompleted: entryOut.liveRescanCompleted,
+          deferredConvIds: entryOut.deferredConvIds,
           stats: msg.stats
         };
       } catch (err) {
@@ -4007,21 +4211,29 @@ async function collectTokenHistoryJsonAsync(options = {}) {
 
     const fallbackRes = await runTokenHistoryJobInThread(options, false);
     lastScanStats = fallbackRes.stats || null;
-    cachedTokenHistoryEntry = {
+    const entryOut = {
       home,
       at: Date.now(),
       hasModels: Boolean(fallbackRes.hasModels),
       attrIncomplete: Boolean(fallbackRes.attrIncomplete),
+      liveRescanCompleted: Boolean(fallbackRes.liveRescanCompleted),
+      deferredConvIds: Array.isArray(fallbackRes.deferredConvIds) ? fallbackRes.deferredConvIds : null,
       recentGeminiTurns: Array.isArray(fallbackRes.recentGeminiTurns) ? fallbackRes.recentGeminiTurns : [],
       cascadeModelConfigs: Array.isArray(fallbackRes.cascadeModelConfigs) ? fallbackRes.cascadeModelConfigs : [],
       json: fallbackRes.json,
       obj: null
     };
+    if (myCollectorSeq >= appliedCollectorHistoryCacheSeq) {
+      appliedCollectorHistoryCacheSeq = myCollectorSeq;
+      cachedTokenHistoryEntry = entryOut;
+    }
     return {
       json: fallbackRes.json,
-      recentGeminiTurns: cachedTokenHistoryEntry.recentGeminiTurns,
-      cascadeModelConfigs: cachedTokenHistoryEntry.cascadeModelConfigs,
-      attrIncomplete: cachedTokenHistoryEntry.attrIncomplete,
+      recentGeminiTurns: entryOut.recentGeminiTurns,
+      cascadeModelConfigs: entryOut.cascadeModelConfigs,
+      attrIncomplete: entryOut.attrIncomplete,
+      liveRescanCompleted: entryOut.liveRescanCompleted,
+      deferredConvIds: entryOut.deferredConvIds,
       stats: fallbackRes.stats
     };
   })();

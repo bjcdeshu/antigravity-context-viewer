@@ -38,12 +38,16 @@
     MODEL_PLACEHOLDER_M533: { family: 'gemini-4-neon', label: 'Gemini 4 Neon (Medium)' },
     MODEL_PLACEHOLDER_M534: { family: 'gemini-4-neon', label: 'Gemini 4 Neon (Low)' },
     MODEL_PLACEHOLDER_M535: { family: 'gemini-4-neon', label: 'Gemini 4 Neon (XHigh)' },
+    MODEL_PLACEHOLDER_M556: { family: 'gemini-helium', label: 'Gemini Helium (High)' },
+    MODEL_PLACEHOLDER_M557: { family: 'gemini-helium', label: 'Gemini Helium (Medium)' },
+    MODEL_PLACEHOLDER_M558: { family: 'gemini-helium', label: 'Gemini Helium (Low)' },
+    MODEL_PLACEHOLDER_M559: { family: 'gemini-helium', label: 'Gemini Helium (XHigh)' },
     MODEL_PLACEHOLDER_M537: { family: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
     MODEL_PLACEHOLDER_M667: { family: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
     MODEL_PLACEHOLDER_M681: { family: 'gemini-pro-orchestrator-argon', label: 'Orchestrator (Argon)' }
   };
 
-  // 官方公开 Developer API 费率目录（USD / 百万 Token；核对日期：2026-11）
+  // 官方公开 Developer API 费率目录（USD / 百万 Token；核对日期：2026-12）
   const API_PRICING_CATALOG = {
     'gemini-4-argon': {
       label: 'Gemini 4 Argon',
@@ -69,6 +73,12 @@
       label: 'Gemini 4 Hydrogen',
       shortLabel: 'Hydrogen',
       color: '#38bdf8',
+      standard: { input: 1.50, cacheRead: 0.075, output: 7.50 }
+    },
+    'gemini-helium': {
+      label: 'Gemini Helium',
+      shortLabel: 'Helium',
+      color: '#67e8f9',
       standard: { input: 1.50, cacheRead: 0.075, output: 7.50 }
     },
     'gemini-pro-orchestrator': {
@@ -205,6 +215,7 @@
       return 'gemini-pro-orchestrator';
     }
     if (s.includes('neon') || s.includes('gemini-4-neon')) return 'gemini-4-neon';
+    if (s.includes('helium') || s.includes('gemini-helium')) return 'gemini-helium';
     if (s.includes('hydrogen') || s.includes('gemini-4-hydrogen')) return 'gemini-4-hydrogen';
     if (s.includes('carbon') || s.includes('gemini-4-carbon')) return 'gemini-4-carbon';
     if (s.includes('argon') || s.includes('gemini-4-argon')) return 'gemini-4-argon';
@@ -278,6 +289,7 @@
       'gemini-4-carbon': 'Gemini 4 Carbon 配额',
       'gemini-4-argon': 'Gemini 4 Argon 配额',
       'gemini-4-neon': 'Gemini 4 Neon 配额',
+      'gemini-helium': 'Gemini Helium 配额',
       'gemini-4-hydrogen': 'Gemini 4 Hydrogen 配额',
       'gemini-pro-orchestrator': 'Orchestrator (Carbon) 配额',
       'gemini-pro-orchestrator-argon': 'Orchestrator (Argon) 配额',
@@ -553,10 +565,109 @@
     };
   }
 
+  function isExternalProviderModel(rawModel, cascadeModelConfigs) {
+    const raw = String(rawModel || '').trim();
+    if (!raw) return false;
+    const resolved = resolveModelDisplayLabel(raw, cascadeModelConfigs);
+    const probe = resolved && resolved !== raw ? `${raw} ${resolved}` : raw;
+    return /(?:^|[·/\s(])(?:devin|workbuddy|mumo|anyrouter|openrouter)(?:$|[·/\s):])/i.test(probe);
+  }
+
   function isGeminiApiKeyModel(modelOrKey, cascadeModelConfigs) {
+    if (isExternalProviderModel(modelOrKey, cascadeModelConfigs)) return false;
     const fam = normalizeModelFamily(modelOrKey, cascadeModelConfigs);
     if (!fam) return false;
     return fam.startsWith('gemini-');
+  }
+
+  function classifyGeminiPoolBucket(modelOrKey, cascadeModelConfigs) {
+    const fam = normalizeModelFamily(modelOrKey, cascadeModelConfigs) || '';
+    if (
+      fam === 'gemini-4-carbon' ||
+      fam === 'gemini-pro-orchestrator' ||
+      fam === 'gemini-4-argon' ||
+      fam === 'gemini-pro-orchestrator-argon'
+    ) {
+      return 'carbon';
+    }
+    if (fam === 'gemini-4-neon' || fam === 'gemini-pro-orchestrator-neon') {
+      return 'neon';
+    }
+    return 'other';
+  }
+
+  function sanitizeAccountDomain(emailOrDomain) {
+    const raw = String(emailOrDomain || '').trim().toLowerCase();
+    if (!raw) return '';
+    const atIdx = raw.lastIndexOf('@');
+    const domPart = atIdx >= 0 ? raw.slice(atIdx + 1) : raw;
+    const cleaned = domPart.replace(/[^a-z0-9.-]/g, '').replace(/^[.-]+|[.-]+$/g, '');
+    if (!cleaned || !cleaned.includes('.')) return '';
+    return cleaned.slice(0, 120);
+  }
+
+  function fnv1aHex(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+  }
+
+  function buildTeamSlotId(domain) {
+    const clean = sanitizeAccountDomain(domain);
+    if (!clean) return '';
+    const candidate = `team:${clean}`;
+    if (candidate.length <= 48) return candidate;
+    return `team:${clean.slice(0, 34)}_${fnv1aHex(clean)}`;
+  }
+
+  function isTeamSlotId(slotId) {
+    return String(slotId || '').startsWith('team:');
+  }
+
+  function resolveManagedTeamProfile(options = {}) {
+    const ak = options.apiKeyStatus;
+    if (ak && (ak.active || ak.statusUnknown)) {
+      return { active: false };
+    }
+    const normQuota = normalizeQuotaSummary(options.quotaSummary, {
+      currentModel: options.currentModel || '',
+      cascadeModelConfigs: options.cascadeModelConfigs,
+      nowMs: options.nowMs
+    });
+    if (normQuota.hasQuota) {
+      return { active: false };
+    }
+    const tierId = String(options.userTier?.id || '').trim();
+    const tierName = String(options.userTier?.name || '').trim();
+    const tierProbe = `${tierId} ${tierName}`.toLowerCase();
+    const rawGroups = Array.isArray(options.quotaSummary?.groups) ? options.quotaSummary.groups : [];
+    const hasManagedGroupCopy = rawGroups.some(g =>
+      /draws from your quota|managed by your administrator|contact your administrator|shared quota|prepaid credits/i.test(String(g?.description || ''))
+    );
+    const isManagedTier = /\b(?:teams?|enterprise|workspace|business)\b|ws-gemini-teams/i.test(tierProbe);
+    const domain = sanitizeAccountDomain(options.accountDomain || '');
+    const isCustomDomain = Boolean(domain && domain !== 'gmail.com' && domain !== 'googlemail.com');
+    if (!isManagedTier && !hasManagedGroupCopy && !(isCustomDomain && rawGroups.length > 0)) {
+      return { active: false };
+    }
+    const isPremium = /premium/i.test(tierProbe);
+    const defaultCapUSD = 600;
+    const slotId = buildTeamSlotId(domain);
+    const identityPending = !slotId;
+    return {
+      active: true,
+      identityPending,
+      slotId,
+      domain,
+      displayDomain: domain || tierName || 'Team',
+      tierId,
+      tierName: tierName || (isPremium ? 'Gemini Team Premium' : 'Gemini Team'),
+      isPremium,
+      defaultCapUSD
+    };
   }
 
   const LEDGER_SCHEMA_VERSION = 3;
@@ -579,8 +690,86 @@
     return sum;
   }
 
+  function computeTeamSlotTotals(entry, cascadeModelConfigs) {
+    if (!entry || typeof entry !== 'object') {
+      return {
+        rawSpentUSD: 0,
+        carbonSpentUSD: 0,
+        neonSpentUSD: 0,
+        otherSpentUSD: 0,
+        weightedSpentUSD: 0,
+        billedTurnCount: 0
+      };
+    }
+    const cw = Number(entry.carbonWeight) === 3 ? 3 : 1;
+    if (entry.summaryOnly === true || entry.billedTurns == null) {
+      const carbon = Math.max(0, Number(entry.carbonSpentUSD) || 0);
+      const neon = Math.max(0, Number(entry.neonSpentUSD) || 0);
+      const other = Math.max(0, Number(entry.otherSpentUSD) || 0);
+      const rawFallback = Math.max(0, Number(entry.rawSpentUSD ?? entry.spentUSD) || 0);
+      const hasSplit = (carbon + neon + other) > 0 || entry.carbonSpentUSD !== undefined;
+      const rawSpentUSD = hasSplit ? Number((carbon + neon + other).toFixed(6)) : Number(rawFallback.toFixed(6));
+      const weightedSpentUSD = hasSplit
+        ? Number((carbon * cw + neon + other).toFixed(6))
+        : Number(Math.max(0, Number(entry.weightedSpentUSD ?? rawSpentUSD) || 0).toFixed(6));
+      return {
+        rawSpentUSD,
+        carbonSpentUSD: Number(carbon.toFixed(6)),
+        neonSpentUSD: Number(neon.toFixed(6)),
+        otherSpentUSD: Number(other.toFixed(6)),
+        weightedSpentUSD,
+        billedTurnCount: Math.max(0, Number(entry.billedTurnCount) || 0)
+      };
+    }
+    let carbon = 0;
+    let neon = 0;
+    let other = 0;
+    let count = 0;
+    for (const val of Object.values(entry.billedTurns)) {
+      const c = Array.isArray(val) ? Number(val[0]) : Number(val);
+      if (!Number.isFinite(c) || c < 0) continue;
+      count += 1;
+      const fam = Array.isArray(val) && typeof val[2] === 'string' ? val[2] : '';
+      const bucket = classifyGeminiPoolBucket(fam, cascadeModelConfigs);
+      if (bucket === 'carbon') carbon += c;
+      else if (bucket === 'neon') neon += c;
+      else other += c;
+    }
+    const rawSpentUSD = Number((carbon + neon + other).toFixed(6));
+    const weightedSpentUSD = Number((carbon * cw + neon + other).toFixed(6));
+    return {
+      rawSpentUSD,
+      carbonSpentUSD: Number(carbon.toFixed(6)),
+      neonSpentUSD: Number(neon.toFixed(6)),
+      otherSpentUSD: Number(other.toFixed(6)),
+      weightedSpentUSD,
+      billedTurnCount: count
+    };
+  }
+
+  function normalizeExhaustionSnapshot(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const capturedAt = Number(raw.capturedAt);
+    if (!Number.isFinite(capturedAt) || capturedAt <= 0) return null;
+    return {
+      capturedAt,
+      dateKey: /^\d{4}-\d{2}-\d{2}$/.test(String(raw.dateKey || '')) ? String(raw.dateKey) : '',
+      rawSpentUSD: Math.max(0, Number(Number(raw.rawSpentUSD || 0).toFixed(4))),
+      weightedSpentUSD: Math.max(0, Number(Number(raw.weightedSpentUSD || 0).toFixed(4))),
+      carbonSpentUSD: Math.max(0, Number(Number(raw.carbonSpentUSD || 0).toFixed(4))),
+      neonSpentUSD: Math.max(0, Number(Number(raw.neonSpentUSD || 0).toFixed(4))),
+      otherSpentUSD: Math.max(0, Number(Number(raw.otherSpentUSD || 0).toFixed(4))),
+      carbonWeight: Number(raw.carbonWeight) === 3 ? 3 : 1,
+      billedTurnCount: Math.max(0, Math.floor(Number(raw.billedTurnCount) || 0)),
+      model: String(raw.model || '').slice(0, 64)
+    };
+  }
+
   function computeSlotSpentUSD(entry) {
     if (!entry || typeof entry !== 'object') return 0;
+    if (entry.kind === 'team') {
+      return computeTeamSlotTotals(entry).weightedSpentUSD;
+    }
     if (Number(entry.ledgerVersion) >= LEDGER_SCHEMA_VERSION) {
       if (entry.summaryOnly === true || (entry.billedTurns == null && entry.carriedSpentUSD == null && typeof entry.spentUSD === 'number' && Number.isFinite(entry.spentUSD))) {
         return Math.max(0, Number(entry.spentUSD) || 0);
@@ -593,12 +782,16 @@
     return Math.max(0, Number(entry.spentUSD) || 0);
   }
 
-  function normalizeApiKeyLedgerSlot(v) {
+  function normalizeApiKeyLedgerSlot(v, slotKeyHint = '') {
     if (!v || typeof v !== 'object') return null;
-    const isV3 = Number(v.ledgerVersion) >= LEDGER_SCHEMA_VERSION;
+    const isTeam = v.kind === 'team' || isTeamSlotId(slotKeyHint);
+    const isV3 = isTeam || Number(v.ledgerVersion) >= LEDGER_SCHEMA_VERSION;
     const isSummaryOnly = isV3 && (
       v.summaryOnly === true ||
-      (v.billedTurns === undefined && v.carriedSpentUSD === undefined && typeof v.spentUSD === 'number' && Number.isFinite(v.spentUSD))
+      (v.billedTurns === undefined && v.carriedSpentUSD === undefined && (
+        (typeof v.spentUSD === 'number' && Number.isFinite(v.spentUSD)) ||
+        (typeof v.rawSpentUSD === 'number' && Number.isFinite(v.rawSpentUSD))
+      ))
     );
     const billedTurns = {};
     if (v.billedTurns && typeof v.billedTurns === 'object') {
@@ -606,8 +799,16 @@
         if (!tk || tk.length > 160) continue;
         const c = Array.isArray(val) ? Number(val[0]) : Number(val);
         const dk = Array.isArray(val) && /^\d{4}-\d{2}-\d{2}$/.test(String(val[1] || '')) ? String(val[1]) : '';
+        const fam = Array.isArray(val) && typeof val[2] === 'string' ? val[2].slice(0, 48) : '';
+        const minValidTs = isTeam && Array.isArray(val) && Number.isFinite(Number(val[3])) && Number(val[3]) > 0
+          ? Math.round(Number(val[3]))
+          : 0;
         if (Number.isFinite(c) && c >= 0) {
-          billedTurns[tk] = [Number(c.toFixed(6)), dk];
+          if (minValidTs > 0) {
+            billedTurns[tk] = [Number(c.toFixed(6)), dk, fam, minValidTs];
+          } else {
+            billedTurns[tk] = fam ? [Number(c.toFixed(6)), dk, fam] : [Number(c.toFixed(6)), dk];
+          }
         }
       }
     }
@@ -617,6 +818,65 @@
         if (!tk || tk.length > 160) continue;
         baselineTurnKeys[tk] = /^\d{4}-\d{2}-\d{2}$/.test(String(dk || '')) ? String(dk) : '';
       }
+    }
+
+    if (isTeam) {
+      const capCleared = Boolean(v.capCleared);
+      const hasCap = !capCleared && v.weeklyCapUSD != null && v.weeklyCapUSD !== '' && Number.isFinite(Number(v.weeklyCapUSD)) && Number(v.weeklyCapUSD) > 0;
+      const warnPct = (v.warnRemainingPct != null && v.warnRemainingPct !== '' && Number.isFinite(Number(v.warnRemainingPct)))
+        ? Math.max(0, Math.min(99, Math.round(Number(v.warnRemainingPct))))
+        : 20;
+      const carbonWeight = Number(v.carbonWeight) === 3 ? 3 : 1;
+      const lastExhaustion = normalizeExhaustionSnapshot(v.lastExhaustion);
+      const teamSlot = {
+        kind: 'team',
+        ledgerVersion: LEDGER_SCHEMA_VERSION,
+        ...(hasCap ? { weeklyCapUSD: Number(Number(v.weeklyCapUSD).toFixed(2)) } : {}),
+        ...(capCleared ? { capCleared: true } : {}),
+        warnRemainingPct: warnPct,
+        carbonWeight,
+        ...(typeof v.slotCreatedAt === 'number' && Number.isFinite(v.slotCreatedAt) ? { slotCreatedAt: v.slotCreatedAt } : {}),
+        ...(typeof v.cycleResetDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.cycleResetDate) ? { cycleResetDate: v.cycleResetDate } : {}),
+        ...(typeof v.cycleResetAt === 'number' && Number.isFinite(v.cycleResetAt) ? { cycleResetAt: v.cycleResetAt } : {}),
+        ...(v.pendingBaseline === true ? { pendingBaseline: true } : {}),
+        ...(v.pendingSwitchBaseline === true ? { pendingSwitchBaseline: true } : {}),
+        ...(typeof v.switchReturnedAt === 'number' && Number.isFinite(v.switchReturnedAt) ? { switchReturnedAt: v.switchReturnedAt } : {}),
+        ...(typeof v.switchReturnedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.switchReturnedDate) ? { switchReturnedDate: v.switchReturnedDate } : {}),
+        ...(typeof v.lastSwitchCutoffAt === 'number' && Number.isFinite(v.lastSwitchCutoffAt) ? { lastSwitchCutoffAt: v.lastSwitchCutoffAt } : {}),
+        ...(Array.isArray(v.pendingDeferredConvIds) ? { pendingDeferredConvIds: v.pendingDeferredConvIds.slice(0, 4096).map(String) } : {}),
+        ...(!isSummaryOnly && v.partialReturnTurnKeys && typeof v.partialReturnTurnKeys === 'object' ? {
+          partialReturnTurnKeys: Object.fromEntries(
+            Object.entries(v.partialReturnTurnKeys)
+              .filter(([tk]) => tk && tk.length <= 160)
+              .map(([tk, dk]) => [tk, /^\d{4}-\d{2}-\d{2}$/.test(String(dk || '')) ? String(dk) : ''])
+          )
+        } : {}),
+        ...(lastExhaustion ? { lastExhaustion } : {}),
+        hidden: Boolean(v.hidden)
+      };
+      if (isSummaryOnly) {
+        teamSlot.summaryOnly = true;
+        teamSlot.carbonSpentUSD = Math.max(0, Number(v.carbonSpentUSD) || 0);
+        teamSlot.neonSpentUSD = Math.max(0, Number(v.neonSpentUSD) || 0);
+        teamSlot.otherSpentUSD = Math.max(0, Number(v.otherSpentUSD) || 0);
+        teamSlot.rawSpentUSD = Math.max(0, Number(v.rawSpentUSD ?? (teamSlot.carbonSpentUSD + teamSlot.neonSpentUSD + teamSlot.otherSpentUSD)) || 0);
+        const totals = computeTeamSlotTotals(teamSlot);
+        teamSlot.weightedSpentUSD = totals.weightedSpentUSD;
+        teamSlot.spentUSD = totals.weightedSpentUSD;
+        teamSlot.billedTurnCount = Math.max(0, Number(v.billedTurnCount) || 0);
+      } else {
+        teamSlot.baselineTurnKeys = baselineTurnKeys;
+        teamSlot.billedTurns = billedTurns;
+        const totals = computeTeamSlotTotals(teamSlot);
+        teamSlot.rawSpentUSD = totals.rawSpentUSD;
+        teamSlot.carbonSpentUSD = totals.carbonSpentUSD;
+        teamSlot.neonSpentUSD = totals.neonSpentUSD;
+        teamSlot.otherSpentUSD = totals.otherSpentUSD;
+        teamSlot.weightedSpentUSD = totals.weightedSpentUSD;
+        teamSlot.spentUSD = totals.weightedSpentUSD;
+        teamSlot.billedTurnCount = totals.billedTurnCount;
+      }
+      return teamSlot;
     }
     const slot = {
       ...(isV3 ? { ledgerVersion: LEDGER_SCHEMA_VERSION } : {}),
@@ -679,7 +939,7 @@
     for (const [k, v] of entries) {
       if (!k || k === 'lastActiveMode' || k === 'slots') continue;
       const safeKey = String(k).slice(0, 48);
-      const norm = normalizeApiKeyLedgerSlot(v);
+      const norm = normalizeApiKeyLedgerSlot(v, safeKey);
       if (norm) out.slots[safeKey] = norm;
     }
     return out;
@@ -745,6 +1005,474 @@
     return { store, mutated: true };
   }
 
+  function syncTeamSlotComputedFields(entry, cascadeModelConfigs) {
+    const totals = computeTeamSlotTotals(entry, cascadeModelConfigs);
+    let changed = false;
+    const checkNum = (field, val) => {
+      if (Math.abs((Number(entry[field]) || 0) - val) > 1e-6) {
+        entry[field] = val;
+        changed = true;
+      }
+    };
+    checkNum('rawSpentUSD', totals.rawSpentUSD);
+    checkNum('carbonSpentUSD', totals.carbonSpentUSD);
+    checkNum('neonSpentUSD', totals.neonSpentUSD);
+    checkNum('otherSpentUSD', totals.otherSpentUSD);
+    checkNum('weightedSpentUSD', totals.weightedSpentUSD);
+    checkNum('spentUSD', totals.weightedSpentUSD);
+    if (entry.billedTurnCount !== totals.billedTurnCount) {
+      entry.billedTurnCount = totals.billedTurnCount;
+      changed = true;
+    }
+    return changed;
+  }
+
+  function configureTeamLedgerSlot(rawStore, options = {}) {
+    const store = normalizeApiKeyLedgerStore(rawStore);
+    const rawSlotId = String(options.slotId || '').slice(0, 48);
+    const slotId = isTeamSlotId(rawSlotId) ? rawSlotId : (rawSlotId ? buildTeamSlotId(rawSlotId) : '');
+    if (!slotId) return { store, mutated: false };
+
+    const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(options.todayKey || '')) ? String(options.todayKey) : getLocalTodayKey();
+    const rollingMinDate = shiftLocalYmd(todayKey, -6) || todayKey;
+    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+    const existing = (store.slots[slotId] && store.slots[slotId].kind === 'team' && store.slots[slotId].summaryOnly !== true)
+      ? store.slots[slotId]
+      : null;
+
+    const entry = existing ? {
+      ...existing,
+      baselineTurnKeys: { ...(existing.baselineTurnKeys || {}) },
+      billedTurns: { ...(existing.billedTurns || {}) }
+    } : {
+      kind: 'team',
+      ledgerVersion: LEDGER_SCHEMA_VERSION,
+      warnRemainingPct: 20,
+      carbonWeight: 1,
+      slotCreatedAt: nowMs,
+      pendingBaseline: !(options.turnsReady === true),
+      baselineTurnKeys: options.turnsReady === true ? buildBaselineMapFromTurns(options.turns, rollingMinDate) : {},
+      billedTurns: {},
+      rawSpentUSD: 0,
+      carbonSpentUSD: 0,
+      neonSpentUSD: 0,
+      otherSpentUSD: 0,
+      weightedSpentUSD: 0,
+      spentUSD: 0,
+      billedTurnCount: 0,
+      hidden: Boolean(options.hidden)
+    };
+
+    if (options.capCleared === true || options.weeklyCapUSD === null || options.weeklyCapUSD === '') {
+      delete entry.weeklyCapUSD;
+      entry.capCleared = true;
+    } else if (options.weeklyCapUSD !== undefined && Number.isFinite(Number(options.weeklyCapUSD)) && Number(options.weeklyCapUSD) > 0) {
+      entry.weeklyCapUSD = Number(Number(options.weeklyCapUSD).toFixed(2));
+      delete entry.capCleared;
+    }
+
+    if (options.warnRemainingPct !== undefined && options.warnRemainingPct !== null && options.warnRemainingPct !== '' && Number.isFinite(Number(options.warnRemainingPct))) {
+      entry.warnRemainingPct = Math.max(0, Math.min(99, Math.round(Number(options.warnRemainingPct))));
+    }
+
+    if (options.carbonWeight !== undefined) {
+      entry.carbonWeight = Number(options.carbonWeight) === 3 ? 3 : 1;
+    }
+
+    if (options.hidden !== undefined) {
+      entry.hidden = Boolean(options.hidden);
+    }
+
+    if (options.resetCycle === true) {
+      if (options.turnsReady !== true) {
+        return { store, mutated: false, deferred: true };
+      }
+      const nextBaseline = buildBaselineMapFromTurns(options.turns, rollingMinDate);
+      if (Array.isArray(options.extraBaselineTurnKeys)) {
+        for (const tk of options.extraBaselineTurnKeys) {
+          const cleanTk = String(tk || '').trim();
+          if (cleanTk && cleanTk.length <= 160) nextBaseline[cleanTk] = todayKey;
+        }
+      }
+      entry.cycleResetDate = todayKey;
+      entry.cycleResetAt = nowMs;
+      entry.baselineTurnKeys = nextBaseline;
+      entry.billedTurns = {};
+      entry.pendingBaseline = false;
+      delete entry.pendingSwitchBaseline;
+      delete entry.switchReturnedAt;
+      delete entry.switchReturnedDate;
+      delete entry.lastSwitchCutoffAt;
+      delete entry.pendingDeferredConvIds;
+      delete entry.partialReturnTurnKeys;
+      delete entry.lastExhaustion;
+    }
+
+    syncTeamSlotComputedFields(entry, options.cascadeModelConfigs);
+    store.slots[slotId] = entry;
+    // Only update `lastActiveMode` when initializing a brand-new slot or completing an explicit `resetCycle`.
+    // Settings-only edits (cap, warning, weight, hidden) must never overwrite a pending switch marker.
+    if (options.isActiveSlot === true && (options.resetCycle === true || (!existing && !store.lastActiveMode))) {
+      store.lastActiveMode = slotId;
+    }
+    return { store, mutated: true };
+  }
+
+  function recordTeamExhaustionInStore(rawStore, options = {}) {
+    const store = normalizeApiKeyLedgerStore(rawStore);
+    const slotId = String(options.slotId || '').slice(0, 48);
+    if (!isTeamSlotId(slotId)) return { store, mutated: false };
+    const entry = store.slots[slotId];
+    if (!entry || entry.kind !== 'team') return { store, mutated: false };
+    // Freeze the FIRST exhaustion snapshot of the cycle until `resetCycle` clears it,
+    // and require evidence that the failing model actually belongs to the tracked Google Gemini pool.
+    if (entry.lastExhaustion && entry.lastExhaustion.capturedAt) {
+      return { store, mutated: false };
+    }
+    const modelStr = String(options.model || '').trim();
+    if (!modelStr || !isGeminiApiKeyModel(modelStr, options.cascadeModelConfigs)) {
+      return { store, mutated: false };
+    }
+    const stepTsMs = options.stepTimestampMs != null && Number.isFinite(Number(options.stepTimestampMs))
+      ? Number(options.stepTimestampMs)
+      : null;
+    const observedAtMs = options.observedAt != null && Number.isFinite(Number(options.observedAt))
+      ? Number(options.observedAt)
+      : null;
+    if (entry.cycleResetAt) {
+      const resetAt = Number(entry.cycleResetAt);
+      if (stepTsMs !== null && stepTsMs <= resetAt) {
+        return { store, mutated: false };
+      }
+      if (stepTsMs === null && observedAtMs !== null && observedAtMs <= resetAt) {
+        return { store, mutated: false };
+      }
+    }
+    const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(options.todayKey || '')) ? String(options.todayKey) : getLocalTodayKey();
+    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+    const totals = computeTeamSlotTotals(entry, options.cascadeModelConfigs);
+    entry.lastExhaustion = {
+      capturedAt: nowMs,
+      dateKey: todayKey,
+      rawSpentUSD: Number(totals.rawSpentUSD.toFixed(4)),
+      weightedSpentUSD: Number(totals.weightedSpentUSD.toFixed(4)),
+      carbonSpentUSD: Number(totals.carbonSpentUSD.toFixed(4)),
+      neonSpentUSD: Number(totals.neonSpentUSD.toFixed(4)),
+      otherSpentUSD: Number(totals.otherSpentUSD.toFixed(4)),
+      carbonWeight: Number(entry.carbonWeight) === 3 ? 3 : 1,
+      billedTurnCount: totals.billedTurnCount,
+      model: modelStr.slice(0, 64)
+    };
+    return { store, mutated: true };
+  }
+
+  function reconcileTeamLedgerSlot(store, teamProfile, context = {}) {
+    const slotId = String(teamProfile?.slotId || '').slice(0, 48);
+    if (!isTeamSlotId(slotId)) return { store, mutated: false };
+
+    const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(context.todayKey || '')) ? String(context.todayKey) : getLocalTodayKey();
+    const rollingMinDate = shiftLocalYmd(todayKey, -6) || todayKey;
+    const nowMs = Number.isFinite(Number(context.nowMs)) ? Number(context.nowMs) : Date.now();
+    const turnsReady = context.turnsReady === true;
+    const snapshotComplete = context.snapshotComplete !== undefined ? Boolean(context.snapshotComplete) : turnsReady;
+    const turns = Array.isArray(context.turns) ? context.turns : [];
+    const liveTurns = Array.isArray(context.liveTurns) ? context.liveTurns : [];
+    const configs = context.cascadeModelConfigs;
+
+    let entry = store.slots[slotId];
+    let mutated = false;
+
+    const getEffectiveMinDate = ent =>
+      (ent?.cycleResetDate && ent.cycleResetDate > rollingMinDate) ? ent.cycleResetDate : rollingMinDate;
+
+    const getActiveReturnCutoff = ent =>
+      Math.max(Number(ent?.cycleResetAt) || 0, Number(ent?.switchReturnedAt) || 0, Number(ent?.lastSwitchCutoffAt) || 0);
+
+    const ingestTeamBatch = (ent, batch) => {
+      if (!Array.isArray(batch) || batch.length === 0) return false;
+      const minDate = getEffectiveMinDate(ent);
+      const resetAt = Number(ent.cycleResetAt) || 0;
+      const activeCutoff = getActiveReturnCutoff(ent);
+      let batchMutated = false;
+      for (let i = 0; i < batch.length; i++) {
+        const it = batch[i];
+        if (!Array.isArray(it) || it.length < 3) continue;
+        const tk = String(it[0] || '');
+        const dk = String(it[1] || '');
+        const rawCost = Number.isFinite(Number(it[4])) ? Number(it[4]) : Number(it[2]);
+        const rawFam = typeof it[3] === 'string' ? it[3].slice(0, 48) : '';
+        const turnTs = Number(it[5]);
+        const hasTurnTs = Number.isFinite(turnTs) && turnTs > 0;
+        if (!tk || !/^\d{4}-\d{2}-\d{2}$/.test(dk) || !Number.isFinite(rawCost) || rawCost < 0) continue;
+
+        const prev = ent.billedTurns[tk];
+        const hasPrev = Array.isArray(prev);
+        const prevMinTs = hasPrev && Number.isFinite(Number(prev[3])) && Number(prev[3]) > 0 ? Math.round(Number(prev[3])) : 0;
+        // Confirmed turns from an earlier Team visit (`hasPrev && prevMinTs === 0`) are only invalidated by an explicit `cycleResetAt`.
+        // Unconfirmed turns (`prevMinTs > 0`) carry the exact cutoff of the Team visit in which they were first seen.
+        // Brand-new turns (`!hasPrev`) must strictly exceed the current Team visit's `activeCutoff`.
+        const requiredCutoff = hasPrev
+          ? (prevMinTs > 0 ? Math.max(resetAt, prevMinTs) : resetAt)
+          : activeCutoff;
+
+        if (hasTurnTs && requiredCutoff > 0 && turnTs <= requiredCutoff) {
+          ent.baselineTurnKeys[tk] = dk;
+          if (hasPrev) delete ent.billedTurns[tk];
+          batchMutated = true;
+          continue;
+        }
+
+        if (dk < minDate) continue;
+        if (Object.prototype.hasOwnProperty.call(ent.baselineTurnKeys, tk)) {
+          if (hasPrev) {
+            delete ent.billedTurns[tk];
+            batchMutated = true;
+          }
+          continue;
+        }
+
+        const cost = Number(rawCost.toFixed(6));
+        const prevFam = hasPrev && typeof prev[2] === 'string' ? prev[2] : '';
+        const outFam = rawFam || prevFam;
+        const nextMinTs = hasTurnTs ? 0 : (hasPrev ? prevMinTs : activeCutoff);
+        const nextTuple = nextMinTs > 0
+          ? [cost, dk, outFam, nextMinTs]
+          : (outFam ? [cost, dk, outFam] : [cost, dk]);
+        const unchanged = hasPrev &&
+          Math.abs(prev[0] - cost) <= 1e-6 &&
+          prev[1] === dk &&
+          prevFam === outFam &&
+          prevMinTs === nextMinTs;
+        if (!unchanged) {
+          ent.billedTurns[tk] = nextTuple;
+          batchMutated = true;
+        }
+      }
+      return batchMutated;
+    };
+
+    const recordPartialReturnSnapshot = ent => {
+      if (!turnsReady || !Array.isArray(context.deferredConvIds)) {
+        delete ent.pendingDeferredConvIds;
+        delete ent.partialReturnTurnKeys;
+        return;
+      }
+      const partialKeys = { ...(ent.partialReturnTurnKeys || {}) };
+      for (let i = 0; i < turns.length; i++) {
+        const it = turns[i];
+        if (!Array.isArray(it) || it.length < 3) continue;
+        const tk = String(it[0] || '');
+        const dk = String(it[1] || '');
+        const turnTs = Number(it[5]);
+        if (!tk || (dk && dk < rollingMinDate)) continue;
+        if (Object.prototype.hasOwnProperty.call(ent.billedTurns, tk)) continue;
+        if (Number.isFinite(turnTs) && turnTs > 0 && ent.switchReturnedAt && turnTs > ent.switchReturnedAt) continue;
+        partialKeys[tk] = dk;
+      }
+      ent.partialReturnTurnKeys = partialKeys;
+      ent.pendingDeferredConvIds = context.deferredConvIds.slice(0, 4096).map(String);
+    };
+
+    if (!entry || entry.kind !== 'team' || entry.summaryOnly === true) {
+      const readyNow = Boolean(turnsReady && snapshotComplete);
+      const nextBaseline = {};
+      if (readyNow) {
+        for (let i = 0; i < turns.length; i++) {
+          const it = turns[i];
+          if (!Array.isArray(it) || it.length < 3) continue;
+          const tk = String(it[0] || '');
+          const dk = String(it[1] || '');
+          const turnTs = Number(it[5]);
+          if (!tk || (dk && dk < rollingMinDate)) continue;
+          if (Number.isFinite(turnTs) && turnTs > 0 && turnTs > nowMs) continue;
+          if (dk && dk > todayKey) continue;
+          nextBaseline[tk] = dk;
+        }
+      }
+      entry = {
+        kind: 'team',
+        ledgerVersion: LEDGER_SCHEMA_VERSION,
+        warnRemainingPct: 20,
+        carbonWeight: 1,
+        slotCreatedAt: nowMs,
+        lastSwitchCutoffAt: nowMs,
+        pendingBaseline: !readyNow,
+        ...(!readyNow ? { switchReturnedAt: nowMs, switchReturnedDate: todayKey } : {}),
+        baselineTurnKeys: nextBaseline,
+        billedTurns: {},
+        rawSpentUSD: 0,
+        carbonSpentUSD: 0,
+        neonSpentUSD: 0,
+        otherSpentUSD: 0,
+        weightedSpentUSD: 0,
+        spentUSD: 0,
+        billedTurnCount: 0,
+        hidden: Boolean(entry?.hidden)
+      };
+      if (!readyNow) {
+        recordPartialReturnSnapshot(entry);
+      } else if (turnsReady) {
+        ingestTeamBatch(entry, turns);
+      }
+      if (liveTurns.length > 0) {
+        ingestTeamBatch(entry, liveTurns);
+      }
+      syncTeamSlotComputedFields(entry, configs);
+      store.slots[slotId] = entry;
+      store.lastActiveMode = slotId;
+      return { store, mutated: true };
+    }
+
+    if (!entry.baselineTurnKeys || typeof entry.baselineTurnKeys !== 'object') entry.baselineTurnKeys = {};
+    if (!entry.billedTurns || typeof entry.billedTurns !== 'object') entry.billedTurns = {};
+
+    const isModeSwitch = Boolean(store.lastActiveMode && store.lastActiveMode !== slotId);
+    const needsSwitchBaseline = Boolean(entry.pendingSwitchBaseline);
+    const needsBaseline = Boolean(entry.pendingBaseline);
+
+    if (isModeSwitch || needsSwitchBaseline || needsBaseline) {
+      if (!turnsReady || !snapshotComplete) {
+        if (isModeSwitch) {
+          store.lastActiveMode = slotId;
+          entry.pendingSwitchBaseline = true;
+          entry.switchReturnedAt = nowMs;
+          entry.switchReturnedDate = todayKey;
+          entry.lastSwitchCutoffAt = nowMs;
+          delete entry.partialReturnTurnKeys;
+          recordPartialReturnSnapshot(entry);
+          mutated = true;
+        } else {
+          if (!entry.switchReturnedAt) {
+            entry.switchReturnedAt = nowMs;
+            entry.switchReturnedDate = todayKey;
+            entry.lastSwitchCutoffAt = nowMs;
+            mutated = true;
+          }
+          if (turnsReady && Array.isArray(context.deferredConvIds) && !Array.isArray(entry.pendingDeferredConvIds)) {
+            recordPartialReturnSnapshot(entry);
+            mutated = true;
+          }
+        }
+        if (liveTurns.length > 0 && ingestTeamBatch(entry, liveTurns)) {
+          syncTeamSlotComputedFields(entry, configs);
+          mutated = true;
+        }
+        return { store, mutated };
+      }
+      const effMin = getEffectiveMinDate(entry);
+      const resetAt = Number(entry.cycleResetAt) || 0;
+      const wasDelayed = Boolean((needsSwitchBaseline || needsBaseline) && !isModeSwitch && entry.switchReturnedAt);
+      const cutoffAt = wasDelayed ? (Number(entry.switchReturnedAt) || nowMs) : nowMs;
+      const cutoffDate = wasDelayed ? String(entry.switchReturnedDate || todayKey) : todayKey;
+      const turnTsByKey = new Map();
+      for (let i = 0; i < turns.length; i++) {
+        const it = turns[i];
+        if (!Array.isArray(it) || it.length < 6) continue;
+        const tk = String(it[0] || '');
+        const ts = Number(it[5]);
+        if (tk && Number.isFinite(ts) && ts > 0) turnTsByKey.set(tk, ts);
+      }
+      const preservedBilled = {};
+      for (const [tk, val] of Object.entries(entry.billedTurns)) {
+        const dk = Array.isArray(val) ? String(val[1] || '') : '';
+        if (dk && dk < effMin) continue;
+        const knownTs = turnTsByKey.get(tk) || 0;
+        const itemMinTs = Number.isFinite(Number(val[3])) && Number(val[3]) > 0 ? Math.round(Number(val[3])) : 0;
+        const reqCutoff = itemMinTs > 0 ? Math.max(resetAt, itemMinTs) : resetAt;
+        if (knownTs > 0 && reqCutoff > 0 && knownTs <= reqCutoff) continue;
+        if (knownTs > 0 && itemMinTs > 0) {
+          preservedBilled[tk] = val[2] ? [val[0], val[1], val[2]] : [val[0], val[1]];
+        } else {
+          preservedBilled[tk] = val;
+        }
+      }
+      const deferredSet = (wasDelayed && Array.isArray(entry.pendingDeferredConvIds))
+        ? new Set(entry.pendingDeferredConvIds)
+        : null;
+      const partialKeys = (wasDelayed && entry.partialReturnTurnKeys && typeof entry.partialReturnTurnKeys === 'object')
+        ? entry.partialReturnTurnKeys
+        : null;
+      const shouldExcludeTurnAsPreReturn = (tk, dk, turnTs) => {
+        if (Object.prototype.hasOwnProperty.call(preservedBilled, tk)) return false;
+        if (resetAt > 0 && Number.isFinite(turnTs) && turnTs > 0 && turnTs <= resetAt) return true;
+        if (Object.prototype.hasOwnProperty.call(entry.baselineTurnKeys, tk)) return true;
+        if (Number.isFinite(turnTs) && turnTs > 0 && cutoffAt > 0) {
+          return turnTs <= cutoffAt;
+        }
+        if (cutoffDate && dk && dk > cutoffDate) {
+          return false;
+        }
+        if (partialKeys && Object.prototype.hasOwnProperty.call(partialKeys, tk)) {
+          return true;
+        }
+        if (wasDelayed && deferredSet) {
+          const colon = tk.indexOf(':');
+          const cid = colon > 0 ? tk.slice(0, colon) : '';
+          return deferredSet.has(cid);
+        }
+        return true;
+      };
+      const minBaselineDate = (needsBaseline && !isModeSwitch && !needsSwitchBaseline) ? effMin : rollingMinDate;
+      const nextBaseline = {};
+      for (const [oldTk, oldDk] of Object.entries(entry.baselineTurnKeys)) {
+        if (!oldDk || oldDk >= rollingMinDate) nextBaseline[oldTk] = oldDk;
+      }
+      for (let i = 0; i < turns.length; i++) {
+        const it = turns[i];
+        if (!Array.isArray(it) || it.length < 3) continue;
+        const tk = String(it[0] || '');
+        const dk = String(it[1] || '');
+        const turnTs = Number(it[5]);
+        if (!tk || (dk && dk < minBaselineDate)) continue;
+        if (shouldExcludeTurnAsPreReturn(tk, dk, turnTs)) {
+          nextBaseline[tk] = dk;
+        }
+      }
+      for (const billedTk of Object.keys(preservedBilled)) {
+        delete nextBaseline[billedTk];
+      }
+      entry.billedTurns = preservedBilled;
+      entry.baselineTurnKeys = nextBaseline;
+      entry.pendingBaseline = false;
+      entry.lastSwitchCutoffAt = cutoffAt;
+      delete entry.partialReturnTurnKeys;
+      delete entry.pendingSwitchBaseline;
+      delete entry.switchReturnedAt;
+      delete entry.switchReturnedDate;
+      delete entry.pendingDeferredConvIds;
+      store.lastActiveMode = slotId;
+      mutated = true;
+    } else if (store.lastActiveMode !== slotId) {
+      store.lastActiveMode = slotId;
+      mutated = true;
+    }
+
+    if (turnsReady && ingestTeamBatch(entry, turns)) mutated = true;
+    if (liveTurns.length > 0 && ingestTeamBatch(entry, liveTurns)) mutated = true;
+
+    const effMin = getEffectiveMinDate(entry);
+    for (const [tk, val] of Object.entries(entry.billedTurns)) {
+      const dk = Array.isArray(val) ? String(val[1] || '') : '';
+      if (dk && dk < effMin) {
+        delete entry.billedTurns[tk];
+        mutated = true;
+      }
+    }
+    if (turnsReady && snapshotComplete) {
+      for (const [tk, dk] of Object.entries(entry.baselineTurnKeys)) {
+        if (dk && dk < rollingMinDate) {
+          delete entry.baselineTurnKeys[tk];
+          mutated = true;
+        }
+      }
+    }
+
+    if (syncTeamSlotComputedFields(entry, configs)) {
+      mutated = true;
+    }
+    return { store, mutated };
+  }
+
   function reconcileApiKeyLedgerStore(rawStore, context = {}) {
     const store = normalizeApiKeyLedgerStore(rawStore);
     const apiKeyStatus = context.apiKeyStatus;
@@ -752,6 +1480,19 @@
       return { store, mutated: false };
     }
     if (!apiKeyStatus.active) {
+      if (context.quotaModeUnknown === true) {
+        return { store, mutated: false };
+      }
+      if (context.teamProfile && context.teamProfile.active) {
+        if (context.teamProfile.identityPending || !context.teamProfile.slotId) {
+          if (store.lastActiveMode !== 'team:pending') {
+            store.lastActiveMode = 'team:pending';
+            return { store, mutated: true };
+          }
+          return { store, mutated: false };
+        }
+        return reconcileTeamLedgerSlot(store, context.teamProfile, context);
+      }
       if (store.lastActiveMode !== 'subscription') {
         store.lastActiveMode = 'subscription';
         return { store, mutated: true };
@@ -1056,6 +1797,85 @@
     };
   }
 
+  function evaluateTeamQuotaPool(slotEntry, teamProfile = null) {
+    const hidden = Boolean(slotEntry?.hidden);
+    const defaultCap = Math.max(1, Number(teamProfile?.defaultCapUSD) || 600);
+    const capCleared = Boolean(slotEntry?.capCleared);
+    const hasCustomCap = !capCleared && slotEntry?.weeklyCapUSD != null && slotEntry?.weeklyCapUSD !== '' && Number.isFinite(Number(slotEntry.weeklyCapUSD)) && Number(slotEntry.weeklyCapUSD) > 0;
+    const capUSD = capCleared ? null : (hasCustomCap ? Number(slotEntry.weeklyCapUSD) : defaultCap);
+    const warnPct = (slotEntry?.warnRemainingPct != null && Number.isFinite(Number(slotEntry.warnRemainingPct)))
+      ? Math.max(0, Math.min(99, Math.round(Number(slotEntry.warnRemainingPct))))
+      : 20;
+    const carbonWeight = Number(slotEntry?.carbonWeight) === 3 ? 3 : 1;
+    const totals = computeTeamSlotTotals(slotEntry);
+    const rawSpentUSD = Number(totals.rawSpentUSD.toFixed(4));
+    const weightedSpentUSD = Number(totals.weightedSpentUSD.toFixed(4));
+    const carbonSpentUSD = Number(totals.carbonSpentUSD.toFixed(4));
+    const neonSpentUSD = Number(totals.neonSpentUSD.toFixed(4));
+    const otherSpentUSD = Number(totals.otherSpentUSD.toFixed(4));
+    const lastExhaustion = normalizeExhaustionSnapshot(slotEntry?.lastExhaustion);
+
+    if (capCleared || capUSD == null) {
+      const usedText = rawSpentUSD >= 100 ? `$${rawSpentUSD.toFixed(0)}` : `$${rawSpentUSD.toFixed(2)}`;
+      const refFill = Math.max(0.04, Math.min(1, rawSpentUSD / defaultCap));
+      return {
+        configured: false,
+        capCleared: true,
+        isDefaultCap: false,
+        hidden,
+        capUSD: null,
+        warnPct,
+        carbonWeight,
+        rawSpentUSD,
+        weightedSpentUSD,
+        carbonSpentUSD,
+        neonSpentUSD,
+        otherSpentUSD,
+        billedTurnCount: totals.billedTurnCount,
+        remainingUSD: null,
+        remainingFraction: Number((rawSpentUSD > 0 ? refFill : 0).toFixed(4)),
+        remainingPct: null,
+        tone: 'normal',
+        pillText: `7d ${usedText}`,
+        compactPillText: usedText,
+        cycleResetDate: String(slotEntry?.cycleResetDate || ''),
+        cycleResetAt: Number(slotEntry?.cycleResetAt || slotEntry?.slotCreatedAt) || 0,
+        lastExhaustion
+      };
+    }
+
+    const remainingUSD = capUSD - weightedSpentUSD;
+    const remainingFraction = Math.max(0, Math.min(1, remainingUSD / capUSD));
+    const remainingPct = Math.round(remainingFraction * 100);
+    const tone = (remainingUSD <= 0 || remainingPct <= 5)
+      ? 'danger'
+      : (remainingPct <= warnPct ? 'warn' : 'normal');
+    return {
+      configured: true,
+      capCleared: false,
+      isDefaultCap: !hasCustomCap,
+      hidden,
+      capUSD: Number(capUSD.toFixed(2)),
+      warnPct,
+      carbonWeight,
+      rawSpentUSD,
+      weightedSpentUSD,
+      carbonSpentUSD,
+      neonSpentUSD,
+      otherSpentUSD,
+      billedTurnCount: totals.billedTurnCount,
+      remainingUSD: Number(remainingUSD.toFixed(4)),
+      remainingFraction: Number(remainingFraction.toFixed(4)),
+      remainingPct,
+      tone,
+      pillText: `7d ~${remainingPct}%`,
+      compactPillText: `~${remainingPct}%`,
+      cycleResetDate: String(slotEntry?.cycleResetDate || ''),
+      cycleResetAt: Number(slotEntry?.cycleResetAt || slotEntry?.slotCreatedAt) || 0,
+      lastExhaustion
+    };
+  }
+
   function classifyRequestError(input, options = {}) {
     const error = typeof input === 'string' ? input : String(input?.error || input?.message || '');
     const currentModel = options.currentModel || '';
@@ -1277,7 +2097,8 @@
     const lastRetry = (m.retryInfos || []).at(-1);
     const error = String(lastRetry?.error || m.error || '');
     const prevContext = options.previousValidContext || null;
-    const rawModelStr = String(m.modelDisplayName || m.responseModel || m.usage?.responseModel || m.usage?.model || m.model || options.currentModel || prevContext?.rawModel || '');
+    const ownRawModelStr = String(m.modelDisplayName || m.responseModel || m.usage?.responseModel || m.usage?.model || m.model || options.currentModel || '');
+    const rawModelStr = ownRawModelStr || String(prevContext?.rawModel || '');
     const model = resolveModelDisplayLabel(rawModelStr, options.cascadeModelConfigs);
 
     const classification = error ? classifyRequestError(error, {
@@ -1350,6 +2171,10 @@
       ? Math.max(...stepIndices)
       : number(m.chatStartMetadata?.startStepIndex);
 
+    const rawStepTs = lastRetry?.createdAt || m.createdAt || m.chatStartMetadata?.createdAt || metadata?.createdAt || metadata?.timestamp || null;
+    const stepTsIso = parseProtoTimestampIso(rawStepTs);
+    const stepTimestampMs = stepTsIso ? new Date(stepTsIso).getTime() : null;
+
     return {
       used: actual ?? (estimate > 0 ? estimate : null), actual, estimate: estimate > 0 ? estimate : null,
       budget: budget > 0 ? budget : null, serviceLimit, exceeded, network, error,
@@ -1360,6 +2185,8 @@
       percent: actual !== null && budget > 0 && !exceeded ? actual / budget * 100 : null,
       model,
       rawModel: rawModelStr,
+      ownRawModel: ownRawModelStr,
+      stepTimestampMs: Number.isFinite(stepTimestampMs) ? stepTimestampMs : null,
       tokenBreakdown,
       lastStepIndex,
       status,
@@ -2307,19 +3134,30 @@
     classifyRequestError,
     resolveModelQuota,
     formatResetTimeZh,
+    parseProtoTimestampIso,
     formatCountdownCompact,
     normalizeQuotaWindowKind,
     normalizeQuotaSummary,
     resolveApiKeySlotId,
+    isExternalProviderModel,
     isGeminiApiKeyModel,
+    classifyGeminiPoolBucket,
+    sanitizeAccountDomain,
+    buildTeamSlotId,
+    isTeamSlotId,
+    resolveManagedTeamProfile,
     LEDGER_SCHEMA_VERSION,
     shiftLocalYmd,
+    computeTeamSlotTotals,
     normalizeApiKeyLedgerStore,
     anchorApiKeyLedgerSlot,
+    configureTeamLedgerSlot,
+    recordTeamExhaustionInStore,
     reconcileApiKeyLedgerStore,
     computeGeminiActualCostSinceDate,
     computeStandardCostSinceDate,
     evaluateApiKeyBalance,
+    evaluateTeamQuotaPool,
     getLvlForRange,
     getDailyReferenceCost,
     calculateIntervalCost,
