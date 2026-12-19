@@ -945,15 +945,18 @@
     return out;
   }
 
-  function buildBaselineMapFromTurns(turns, minDate) {
+  function buildBaselineMapFromTurns(turns, minDate, maxBaselineTs = 0) {
     const map = {};
     if (!Array.isArray(turns)) return map;
+    const cutoff = Number.isFinite(Number(maxBaselineTs)) && Number(maxBaselineTs) > 0 ? Number(maxBaselineTs) : 0;
     for (let i = 0; i < turns.length; i++) {
       const it = turns[i];
       if (!Array.isArray(it) || it.length < 3) continue;
       const tk = String(it[0] || '');
       const dk = String(it[1] || '');
       if (!tk || (minDate && dk && dk < minDate)) continue;
+      const turnTs = Number(it[5]);
+      if (cutoff > 0 && Number.isFinite(turnTs) && turnTs > 0 && turnTs > cutoff) continue;
       map[tk] = dk;
     }
     return map;
@@ -974,7 +977,7 @@
     const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
     const turnsReady = options.turnsReady === true;
     const isActiveSlot = options.isActiveSlot === true;
-    const baselineTurnKeys = turnsReady ? buildBaselineMapFromTurns(options.turns, todayKey) : {};
+    const baselineTurnKeys = turnsReady ? buildBaselineMapFromTurns(options.turns, todayKey, nowMs) : {};
     if (Array.isArray(options.extraBaselineTurnKeys)) {
       for (const tk of options.extraBaselineTurnKeys) {
         const cleanTk = String(tk || '').trim();
@@ -1540,13 +1543,25 @@
           if (!entry.baselineTurnKeys || typeof entry.baselineTurnKeys !== 'object') entry.baselineTurnKeys = {};
           if (!entry.billedTurns || typeof entry.billedTurns !== 'object') entry.billedTurns = {};
           const wDate = entry.windowStartDate || entry.anchorDate || todayKey;
+          const pendingCutoffAt = Number(entry.windowStartAt) > 0
+            ? Number(entry.windowStartAt)
+            : (Number(entry.anchorAt) > 0 ? Number(entry.anchorAt) : 0);
           for (let i = 0; i < liveTurns.length; i++) {
             const it = liveTurns[i];
             if (!Array.isArray(it) || it.length < 3) continue;
             const tk = String(it[0] || '');
             const dk = String(it[1] || '');
             const rawCost = Number(it[2]);
+            const turnTs = Number(it[5]);
+            const hasTurnTs = Number.isFinite(turnTs) && turnTs > 0;
             if (!tk || !/^\d{4}-\d{2}-\d{2}$/.test(dk) || !Number.isFinite(rawCost) || rawCost < 0) continue;
+            if (hasTurnTs && pendingCutoffAt > 0 && turnTs <= pendingCutoffAt) {
+              if (dk >= wDate && !Object.prototype.hasOwnProperty.call(entry.baselineTurnKeys, tk)) {
+                entry.baselineTurnKeys[tk] = dk;
+                mutated = true;
+              }
+              continue;
+            }
             if (dk < wDate) continue;
             if (Object.prototype.hasOwnProperty.call(entry.baselineTurnKeys, tk)) continue;
             const cost = Number(rawCost.toFixed(6));
@@ -1571,7 +1586,12 @@
         ? Math.max(0, Number(entry.carriedSpentUSD) || 0)
         : computeSlotSpentUSD(entry);
       const startDate = (needsBaseline && !isModeSwitch && entry.windowStartDate) ? entry.windowStartDate : todayKey;
-      const nextBaseline = buildBaselineMapFromTurns(turns, startDate);
+      const preservedWindowStartAt = (needsBaseline && isV3Record && !isModeSwitch)
+        ? (Number(entry.windowStartAt) > 0
+          ? Number(entry.windowStartAt)
+          : (Number(entry.anchorAt) > 0 ? Number(entry.anchorAt) : nowMs))
+        : nowMs;
+      const nextBaseline = buildBaselineMapFromTurns(turns, startDate, preservedWindowStartAt);
       // Never exclude turns that were already recorded live after anchoring while baseline was pending.
       for (const billedTk of Object.keys(preserveBilled)) {
         delete nextBaseline[billedTk];
@@ -1590,7 +1610,7 @@
         carriedSpentUSD: Number(carried.toFixed(6)),
         settledSpentUSD: 0,
         windowStartDate: startDate,
-        windowStartAt: nowMs,
+        windowStartAt: preservedWindowStartAt,
         baselineTurnKeys: nextBaseline,
         billedTurns: preserveBilled,
         spentUSD: 0,
@@ -1616,6 +1636,10 @@
     const minDate = (entry.settledBeforeDate && entry.settledBeforeDate > windowDate)
       ? entry.settledBeforeDate
       : windowDate;
+    const anchorCutoffAt = Number(entry.windowStartAt) > 0
+      ? Number(entry.windowStartAt)
+      : (Number(entry.anchorAt) > 0 ? Number(entry.anchorAt) : 0);
+    const existingBilledCutoffAt = Number(entry.anchorAt) > 0 ? Number(entry.anchorAt) : 0;
 
     const ingestBatch = batch => {
       if (!Array.isArray(batch) || batch.length === 0) return;
@@ -1625,7 +1649,28 @@
         const tk = String(it[0] || '');
         const dk = String(it[1] || '');
         const rawCost = Number(it[2]);
+        const turnTs = Number(it[5]);
+        const hasTurnTs = Number.isFinite(turnTs) && turnTs > 0;
         if (!tk || !/^\d{4}-\d{2}-\d{2}$/.test(dk) || !Number.isFinite(rawCost) || rawCost < 0) continue;
+        const alreadyBilled = Object.prototype.hasOwnProperty.call(entry.billedTurns, tk);
+        if (hasTurnTs) {
+          if (alreadyBilled) {
+            if (existingBilledCutoffAt > 0 && turnTs <= existingBilledCutoffAt) {
+              delete entry.billedTurns[tk];
+              mutated = true;
+              if (dk >= minDate && !Object.prototype.hasOwnProperty.call(entry.baselineTurnKeys, tk)) {
+                entry.baselineTurnKeys[tk] = dk;
+              }
+              continue;
+            }
+          } else if (anchorCutoffAt > 0 && turnTs <= anchorCutoffAt) {
+            if (dk >= minDate && !Object.prototype.hasOwnProperty.call(entry.baselineTurnKeys, tk)) {
+              entry.baselineTurnKeys[tk] = dk;
+              mutated = true;
+            }
+            continue;
+          }
+        }
         if (dk < minDate) continue;
         if (Object.prototype.hasOwnProperty.call(entry.baselineTurnKeys, tk)) continue;
         const cost = Number(rawCost.toFixed(6));

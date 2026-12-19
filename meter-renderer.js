@@ -26,6 +26,7 @@
     evaluateApiKeyBalance,
     evaluateTeamQuotaPool,
     applyPostCompactionContext,
+    parseProtoTimestampIso,
     formatResetTimeZh
   } = (globalThis.__AGContextMeterCore || {});
   const host = document.createElement('div');
@@ -66,7 +67,7 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.5.1';
+  const METER_VERSION = '3.5.2';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const QUOTA_RING_RADIUS = RING_RADIUS;
@@ -1496,9 +1497,11 @@
   const range = value => value ? `≈ ${short(value.low)}–${short(value.high)}` : '—';
   const token = value => value == null ? '未提供' : `${fmt(value)} tokens`;
   const state = {
-    route: null, count: 0, latest: null, requestAt: 0, requestError: '',
+    route: null, routeEnteredAt: 0, count: 0, latest: null, requestAt: 0, requestError: '',
     requestBusy: false, requestNext: 0, scanBusy: false, scanNext: 0,
-    scanError: '', scan: null, sessionSteps: new Map(), generation: 0, controllers: new Set(),
+    scanError: '', scan: null, sessionSteps: new Map(), sessionCheckpointSteps: new Map(),
+    seenCheckpointRids: new Set(), checkpointBaselineReady: false, rewindPrunedStepIdx: null, rewindEpoch: 0,
+    generation: 0, controllers: new Set(),
     disposed: false, layoutMode: 'wide', tooltipOpen: false
   };
   const route = () => location.pathname.match(/^\/c\/([a-f\d-]{36})(?:\/|$)/i)?.[1] || null;
@@ -4277,15 +4280,146 @@
     return ak;
   }
 
+  function normalizeSessionCheckpointStep(cp, scannedDates = null, fallbackDateKey = '') {
+    if (!cp || typeof cp !== 'object') return null;
+    const stepIndex = Number(cp.stepIndex ?? cp.step_index);
+    if (!Number.isFinite(stepIndex) || stepIndex < 0) return null;
+    const inp = Math.max(0, Number(cp.inputTokens ?? cp.input) || 0);
+    const cac = Math.max(0, Number(cp.cacheReadTokens ?? cp.cache) || 0);
+    const out = Math.max(0, Number(cp.outputTokens ?? cp.output) || 0);
+    if (inp + cac + out <= 0) return null;
+    const rid = String(cp.rid || `cp:${stepIndex}`).trim() || `cp:${stepIndex}`;
+    const rawModel = String(cp.model ?? cp.rawModel ?? '').trim();
+    const rawTs = Number(cp.createdAtMs ?? cp.stepTimestampMs);
+    const createdAtMs = Number.isFinite(rawTs) && rawTs > 0 ? Math.round(rawTs) : 0;
+    let dateKey = (typeof cp.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(cp.dateKey))
+      ? cp.dateKey
+      : '';
+    if (!dateKey && createdAtMs > 0) {
+      const dt = new Date(createdAtMs);
+      if (!Number.isNaN(dt.getTime())) dateKey = formatLocalYmd(dt);
+    }
+    if (!dateKey && scannedDates && typeof scannedDates === 'object') {
+      const mapped = scannedDates[`step:${stepIndex}`];
+      if (typeof mapped === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(mapped)) {
+        dateKey = mapped;
+      }
+    }
+    return {
+      stepIndex,
+      rid,
+      rawModel,
+      input: inp,
+      cache: cac,
+      output: out,
+      createdAtMs,
+      dateKey: dateKey || fallbackDateKey || formatLocalYmd(new Date()),
+      isCheckpoint: true
+    };
+  }
+
+  function buildSessionBillingTurns(d) {
+    let plannerTurns = Array.from(state.sessionSteps.values()).sort((a, b) => a.absIdx - b.absIdx);
+    if (plannerTurns.length === 0 && d && (d.input > 0 || d.output > 0)) {
+      const uncached = Math.max(0, (Number(d.input) || 0) - (Number(d.cached) || 0));
+      plannerTurns = [{
+        absIdx: 0,
+        stepIdx0: d.lastStepIndex != null && Number.isFinite(Number(d.lastStepIndex)) ? Number(d.lastStepIndex) : null,
+        stepIdxMax: d.lastStepIndex != null && Number.isFinite(Number(d.lastStepIndex)) ? Number(d.lastStepIndex) : null,
+        rid: '',
+        rawModel: d.rawModel || d.model || '',
+        input: uncached,
+        cache: Number(d.cached) || 0,
+        output: Number(d.output) || 0,
+        createdAtMs: Number(d.stepTimestampMs) > 0 ? Math.round(Number(d.stepTimestampMs)) : 0,
+        dateKey: formatLocalYmd(new Date())
+      }];
+    }
+
+    const plannerRids = new Set();
+    for (let i = 0; i < plannerTurns.length; i++) {
+      if (plannerTurns[i]?.rid) plannerRids.add(plannerTurns[i].rid);
+    }
+
+    const prunedBound = state.rewindPrunedStepIdx;
+    const checkpointTurns = [];
+    for (const cp of state.sessionCheckpointSteps.values()) {
+      if (!cp) continue;
+      if (cp.rid && plannerRids.has(cp.rid)) continue;
+      if (prunedBound != null && cp.stepIndex >= prunedBound) continue;
+      checkpointTurns.push(cp);
+    }
+    if (checkpointTurns.length === 0) {
+      return plannerTurns;
+    }
+    checkpointTurns.sort((a, b) => a.stepIndex - b.stepIndex);
+    if (plannerTurns.length === 0) {
+      return checkpointTurns.map((cp, idx) => ({ ...cp, absIdx: idx }));
+    }
+
+    const merged = [];
+    let pi = 0;
+    let ci = 0;
+    const session = state.scan?.session || null;
+    while (pi < plannerTurns.length && ci < checkpointTurns.length) {
+      const p = plannerTurns[pi];
+      const c = checkpointTurns[ci];
+      const pStep = p.stepIdxMax != null && Number.isFinite(Number(p.stepIdxMax))
+        ? Number(p.stepIdxMax)
+        : (p.stepIdx0 != null && Number.isFinite(Number(p.stepIdx0)) ? Number(p.stepIdx0) : null);
+      let takeCheckpointFirst = false;
+      if (pStep !== null) {
+        takeCheckpointFirst = c.stepIndex <= pStep;
+      } else if (Number(p.createdAtMs) > 0 && Number(c.createdAtMs) > 0) {
+        takeCheckpointFirst = c.createdAtMs <= p.createdAtMs;
+      } else {
+        const isTrailingCompaction = Boolean(
+          session &&
+          session.hasPostCheckpointPlannerTurn === false &&
+          Number(session.lastCheckpointStepIdx) >= 0 &&
+          c.stepIndex <= Number(session.lastCheckpointStepIdx)
+        );
+        takeCheckpointFirst = !isTrailingCompaction;
+      }
+      if (takeCheckpointFirst) {
+        merged.push(c);
+        ci++;
+      } else {
+        merged.push(p);
+        pi++;
+      }
+    }
+    while (pi < plannerTurns.length) merged.push(plannerTurns[pi++]);
+    while (ci < checkpointTurns.length) merged.push(checkpointTurns[ci++]);
+    return merged.map((t, idx) => ({ ...t, absIdx: idx }));
+  }
+
   function collectCurrentSessionBaselineTurnKeys() {
-    if (!state.route || state.sessionSteps.size === 0) return [];
+    if (!state.route || (state.sessionSteps.size === 0 && state.sessionCheckpointSteps.size === 0)) return [];
     const todayStr = formatLocalYmd(new Date());
     const keys = [];
+    const seen = new Set();
     for (const step of state.sessionSteps.values()) {
       if (!step) continue;
       if (step.dateKey && step.dateKey < todayStr) continue;
       const rid = String(step.rid || '').trim();
-      if (rid) keys.push(`${state.route}:${rid}`);
+      if (!rid) continue;
+      const tk = `${state.route}:${rid}`;
+      if (!seen.has(tk)) {
+        seen.add(tk);
+        keys.push(tk);
+      }
+    }
+    for (const cp of state.sessionCheckpointSteps.values()) {
+      if (!cp) continue;
+      if (cp.dateKey && cp.dateKey < todayStr) continue;
+      const rid = String(cp.rid || '').trim();
+      if (!rid) continue;
+      const tk = `${state.route}:${rid}`;
+      if (!seen.has(tk)) {
+        seen.add(tk);
+        keys.push(tk);
+      }
     }
     return keys;
   }
@@ -4298,19 +4432,34 @@
     const out = [];
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
-      if (!r || !r.rid || !r.rawModel) continue;
-      if (typeof isGeminiApiKeyModel === 'function' && !isGeminiApiKeyModel(r.rawModel, configs)) continue;
-      const dk = /^\d{4}-\d{2}-\d{2}$/.test(String(r.dateKey || '')) ? String(r.dateKey) : todayStr;
+      if (!r || typeof r !== 'object') continue;
+      const rid = String(r.rid || '').trim();
+      const rawModel = String(r.rawModel ?? r.model ?? '').trim();
+      if (!rid || !rawModel) continue;
+      if (typeof isGeminiApiKeyModel === 'function' && !isGeminiApiKeyModel(rawModel, configs)) continue;
+      const inp = Math.max(0, Number(r.input ?? r.inputTokens) || 0);
+      const cac = Math.max(0, Number(r.cache ?? r.cacheReadTokens) || 0);
+      const outTok = Math.max(0, Number(r.output ?? r.outputTokens) || 0);
+      if (inp + cac + outTok <= 0) continue;
+      const rawTs = Number(r.stepTimestampMs ?? r.createdAtMs);
+      const tsMs = Number.isFinite(rawTs) && rawTs > 0 ? Math.round(rawTs) : 0;
+      const dk = /^\d{4}-\d{2}-\d{2}$/.test(String(r.dateKey || ''))
+        ? String(r.dateKey)
+        : (tsMs > 0 ? formatLocalYmd(new Date(tsMs)) : todayStr);
       const actualCalc = calculateTurnCost(
-        { rawModel: r.rawModel, input: r.input, cache: r.cache, output: r.output, dateKey: dk },
+        { rawModel, input: inp, cache: cac, output: outTok, dateKey: dk },
         { pricingMode: 'actual', cascadeModelConfigs: configs }
       );
       const stdCalc = calculateTurnCost(
-        { rawModel: r.rawModel, input: r.input, cache: r.cache, output: r.output, dateKey: dk },
+        { rawModel, input: inp, cache: cac, output: outTok, dateKey: dk },
         { pricingMode: 'standard', cascadeModelConfigs: configs }
       );
       if (actualCalc.costUSD >= 0) {
-        out.push([`${convId}:${r.rid}`, dk, actualCalc.costUSD, stdCalc.modelKey || '', stdCalc.costUSD]);
+        out.push(
+          tsMs > 0
+            ? [`${convId}:${rid}`, dk, actualCalc.costUSD, stdCalc.modelKey || '', stdCalc.costUSD, tsMs]
+            : [`${convId}:${rid}`, dk, actualCalc.costUSD, stdCalc.modelKey || '', stdCalc.costUSD]
+        );
       }
     }
     return out;
@@ -5545,7 +5694,7 @@
         }
         if (tmMeta) {
           if (hotPending) {
-            tmMeta.textContent = '已升级至 v3.5.1，完整重启一次客户端后自动开启团队配额池独立记账。';
+            tmMeta.textContent = '已升级至 v3.5.2，完整重启一次客户端后自动开启团队配额池独立记账。';
           } else if (teamProfile.identityPending) {
             tmMeta.textContent = '正在向宿主同步组织域名以绑定独立账本…';
           } else {
@@ -7268,18 +7417,7 @@
       const sessMetaLeft = el('sess-cost-meta-left');
       const sessMetaRight = el('sess-cost-meta-right');
 
-      let turnsArr = Array.from(state.sessionSteps.values()).sort((a, b) => a.absIdx - b.absIdx);
-      if (turnsArr.length === 0 && d && (d.input > 0 || d.output > 0)) {
-        const uncached = Math.max(0, (Number(d.input) || 0) - (Number(d.cached) || 0));
-        turnsArr = [{
-          absIdx: 0,
-          rawModel: d.rawModel || d.model || '',
-          input: uncached,
-          cache: Number(d.cached) || 0,
-          output: Number(d.output) || 0,
-          dateKey: formatLocalYmd(new Date())
-        }];
-      }
+      const turnsArr = buildSessionBillingTurns(d);
 
       const sc = (typeof calculateSessionCost === 'function' && turnsArr.length > 0)
         ? calculateSessionCost(turnsArr, {
@@ -7417,7 +7555,11 @@
         // responseModel 位于 chatModel 上（v2.31.2），usage 上的同名字段仅作兼容兜底
         const rawModel = String(cm.modelDisplayName || cm.responseModel || u.responseModel || u.model || cm.model || '');
         // 以该轮真实发生日期计价（优先元数据时间戳 → 轨迹扫描 turnDateByKey → 今日兜底）
-        const stepIdx0 = Array.isArray(rows[i]?.stepIndices) && rows[i].stepIndices.length > 0 ? rows[i].stepIndices[0] : null;
+        const stepIndices = Array.isArray(rows[i]?.stepIndices)
+          ? rows[i].stepIndices.map(Number).filter(Number.isFinite)
+          : [];
+        const stepIdx0 = stepIndices.length > 0 ? stepIndices[0] : null;
+        const stepIdxMax = stepIndices.length > 0 ? Math.max(...stepIndices) : null;
         const mappedDate = byKey && (
           (u.responseId && byKey[u.responseId]) ||
           (u.messageId && byKey[u.messageId]) ||
@@ -7427,29 +7569,70 @@
         const explicitDate = stepDateKey(rows[i], cm) || mappedDate;
         const prevEntry = state.sessionSteps.get(stepKey);
         const dateKey = explicitDate || (prevEntry?.explicitDate ? prevEntry.dateKey : todayKey);
+        const rawRowTs = lastRetry?.createdAt || cm.createdAt || cm.chatStartMetadata?.createdAt || rows[i]?.createdAt || rows[i]?.timestamp || null;
+        const rowIso = typeof parseProtoTimestampIso === 'function' ? parseProtoTimestampIso(rawRowTs) : '';
+        const rowTsMs = rowIso ? Date.parse(rowIso) : 0;
+        const validRowTsMs = Number.isFinite(rowTsMs) && rowTsMs > 0 ? Math.round(rowTsMs) : 0;
         seenKeys.add(stepKey);
         if (prevCount > 0 && absIdx >= prevCount) {
-          const rawRowTs = lastRetry?.createdAt || cm.createdAt || cm.chatStartMetadata?.createdAt || rows[i]?.createdAt || rows[i]?.timestamp || null;
-          const rowIso = typeof parseProtoTimestampIso === 'function' ? parseProtoTimestampIso(rawRowTs) : '';
-          const rowTsMs = rowIso ? Date.parse(rowIso) : 0;
           newlyObservedLiveRows.push({
             rid: canonicalRid,
             rawModel,
-            ...(Number.isFinite(rowTsMs) && rowTsMs > 0 ? { stepTimestampMs: Math.round(rowTsMs) } : {}),
+            ...(validRowTsMs > 0 ? { stepTimestampMs: validRowTsMs } : {}),
             input: inp,
             cache: cac,
             output: out,
             dateKey: dateKey || todayKey
           });
         }
-        state.sessionSteps.set(stepKey, { absIdx, stepIdx0, rid: canonicalRid, rawModel, input: inp, cache: cac, output: out, dateKey, explicitDate: Boolean(explicitDate || prevEntry?.explicitDate) });
+        state.sessionSteps.set(stepKey, {
+          absIdx,
+          stepIdx0,
+          stepIdxMax,
+          createdAtMs: validRowTsMs,
+          rid: canonicalRid,
+          rawModel,
+          input: inp,
+          cache: cac,
+          output: out,
+          dateKey,
+          explicitDate: Boolean(explicitDate || prevEntry?.explicitDate)
+        });
       }
       // 回退 / 编辑早先轮次后：清除已不存在的轮次（索引越界或同一索引已被新响应替换）
       const visibleEnd = offset + rows.length;
+      let maxSeenRowStepIdx = null;
+      for (let i = 0; i < rows.length; i++) {
+        const sArr = Array.isArray(rows[i]?.stepIndices) ? rows[i].stepIndices : [];
+        for (let j = 0; j < sArr.length; j++) {
+          const sv = Number(sArr[j]);
+          if (Number.isFinite(sv)) {
+            maxSeenRowStepIdx = maxSeenRowStepIdx == null ? sv : Math.max(maxSeenRowStepIdx, sv);
+          }
+        }
+      }
+      const trajectoryShrank = prevCount > 0 && state.count < prevCount;
+      let minPrunedStepIdx = null;
       for (const [key, step] of state.sessionSteps) {
         if (step.absIdx >= visibleEnd || (step.absIdx >= offset && !seenKeys.has(key))) {
+          const isRewindPrune = step.absIdx >= visibleEnd ||
+            trajectoryShrank ||
+            (maxSeenRowStepIdx != null && step.stepIdx0 != null && Number.isFinite(step.stepIdx0) && step.stepIdx0 > maxSeenRowStepIdx);
+          if (isRewindPrune && step.stepIdx0 != null && Number.isFinite(step.stepIdx0)) {
+            minPrunedStepIdx = minPrunedStepIdx == null ? step.stepIdx0 : Math.min(minPrunedStepIdx, step.stepIdx0);
+          }
           state.sessionSteps.delete(key);
         }
+      }
+      if (minPrunedStepIdx != null) {
+        state.rewindPrunedStepIdx = state.rewindPrunedStepIdx == null
+          ? minPrunedStepIdx
+          : Math.min(state.rewindPrunedStepIdx, minPrunedStepIdx);
+        state.rewindEpoch++;
+        state.scanNext = 0;
+      } else if (trajectoryShrank) {
+        state.rewindEpoch++;
+        state.scanNext = 0;
       }
       const prevLatestStatus = state.latest?.status || '';
       const prevLatestStep = state.latest?.lastStepIndex ?? null;
@@ -7509,6 +7692,7 @@
 
   async function scan(generation, id, force = false) {
     state.scanBusy = true; render();
+    const scanRewindEpoch = state.rewindEpoch;
     try {
       let result;
       if (window.contextMeterAPI?.scan) result = await window.contextMeterAPI.scan(id, force);
@@ -7534,6 +7718,43 @@
             step.explicitDate = true;
           }
         }
+      }
+      // 同步活动会话的 CHECKPOINT 压缩计费步骤（独立存放，绝不污染 state.sessionSteps 或上下文环估算）
+      const rawCheckpoints = Array.isArray(scanData?.session?.checkpointSteps)
+        ? scanData.session.checkpointSteps
+        : (Array.isArray(scanData?.checkpointSteps) ? scanData.checkpointSteps : null);
+      const newlyObservedCheckpointRows = [];
+      if (rawCheckpoints !== null) {
+        if (state.rewindEpoch === scanRewindEpoch) {
+          state.rewindPrunedStepIdx = null;
+        }
+        const hadBaseline = state.checkpointBaselineReady === true;
+        const todayKey = formatLocalYmd(new Date());
+        const nextCheckpointSteps = new Map();
+        for (let i = 0; i < rawCheckpoints.length; i++) {
+          const norm = normalizeSessionCheckpointStep(rawCheckpoints[i], scannedDates, todayKey);
+          if (!norm) continue;
+          nextCheckpointSteps.set(norm.rid, norm);
+          if (!state.seenCheckpointRids.has(norm.rid)) {
+            state.seenCheckpointRids.add(norm.rid);
+            const isNewSinceRouteOpen = hadBaseline ||
+              state.routeIsFreshNewChat === true ||
+              (norm.createdAtMs > 0 && state.routeEnteredAt > 0 && norm.createdAtMs >= state.routeEnteredAt);
+            if (isNewSinceRouteOpen) {
+              newlyObservedCheckpointRows.push({
+                rid: norm.rid,
+                rawModel: norm.rawModel,
+                ...(norm.createdAtMs > 0 ? { stepTimestampMs: norm.createdAtMs } : {}),
+                input: norm.input,
+                cache: norm.cache,
+                output: norm.output,
+                dateKey: norm.dateKey || todayKey
+              });
+            }
+          }
+        }
+        state.sessionCheckpointSteps = nextCheckpointSteps;
+        state.checkpointBaselineReady = true;
       }
       if (scanData.scannedAt >= state.requestAt && scanData.latest) {
         const prevLatest = state.latest;
@@ -7563,8 +7784,14 @@
       }
       state.latest = withStepError(state.latest);
       renderFiles(scanData.session);
+      if (newlyObservedCheckpointRows.length > 0) {
+        const activeLocalLedger = Boolean(quotaHostState.apiKeyStatus?.active || isManagedTeamActiveNow());
+        if (activeLocalLedger) {
+          void reportNewLiveApiKeyTurns(id, newlyObservedCheckpointRows);
+        }
+      }
     } catch (e) { if (generation === state.generation && !state.disposed) state.scanError = e.message; }
-    finally { if (generation === state.generation && !state.disposed) { state.scanBusy = false; state.scanNext = Date.now() + (document.hidden ? 60000 : 10000); render(); } }
+    finally { if (generation === state.generation && !state.disposed) { state.scanBusy = false; state.scanNext = state.rewindEpoch !== scanRewindEpoch ? 0 : Date.now() + (document.hidden ? 60000 : 10000); render(); } }
   }
 
   let lastHistorySync = 0;
@@ -7576,11 +7803,17 @@
       const alreadyArchived = Boolean(id && ANTIGRAVITY_TOKEN_DATA.sessionRollups && ANTIGRAVITY_TOKEN_DATA.sessionRollups[id]);
       for (const controller of state.controllers) controller.abort(); state.controllers.clear(); state.generation++;
       state.sessionSteps.clear();
+      state.sessionCheckpointSteps.clear();
+      state.seenCheckpointRids.clear();
       pendingTeamExhaustion = null;
       Object.assign(state, {
         hasInitializedRoute: true,
         route: id,
+        routeEnteredAt: Date.now(),
         routeIsFreshNewChat: Boolean(id && wasHome && !alreadyArchived),
+        checkpointBaselineReady: false,
+        rewindPrunedStepIdx: null,
+        rewindEpoch: 0,
         count: 0,
         latest: null,
         requestAt: 0,
@@ -7673,6 +7906,7 @@
     syncWcoForTest: () => syncWindowControlsOverlay(),
     getTokenHistorySnapshotForTest: () => JSON.parse(JSON.stringify(ANTIGRAVITY_TOKEN_DATA)),
     getSessionStepsForTest: () => Array.from(state.sessionSteps.entries()).map(([key, v]) => ({ key, ...v })),
+    getSessionCheckpointStepsForTest: () => Array.from(state.sessionCheckpointSteps.entries()).map(([key, v]) => ({ key, ...v })),
     getTimelineWindow: () => {
       const w = computeTimelineWindow();
       return {

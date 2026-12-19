@@ -591,6 +591,7 @@ async function setGeminiApiKeyAsync(origin, apiKey, options = {}) {
 function canonicalizeTurnRid(rawRid, convId, fallbackIdx, dk) {
   const s = String(rawRid || '').trim();
   if (!s) return `idx:${fallbackIdx}:${dk}`;
+  if (s.startsWith('cp:')) return s;
   // Canonicalize legacy token-count-suffixed fallback IDs (`<convId>:<idx>:<steps>:<inp>:<out>`)
   // to the stable token-count-independent form (`idx:<idx>:<steps>`) so rescans never change turnKey.
   const legacyPrefix = `${convId}:`;
@@ -891,6 +892,11 @@ async function collectDirect(origin, id, options = {}) {
         };
       }
     }
+    const checkpointSteps = buildActiveSessionCheckpointSteps(steps, id, {
+      homeDir: options.homeDir,
+      cascadeModelConfigs: modelConfigs,
+      generatorMetadata: tail?.generatorMetadata
+    });
     const unknownFiles = attachments.filter(a => a.status !== 'parsed').length;
     const result = {
       version: '3.1.0',
@@ -898,6 +904,7 @@ async function collectDirect(origin, id, options = {}) {
       latest,
       session: {
         ...session,
+        checkpointSteps,
         media: undefined,
         attachmentTotal,
         total,
@@ -931,8 +938,9 @@ async function collectDirect(origin, id, options = {}) {
 // Persistent Transcript Index + Incremental Byte-Offset Tail Reader
 // ============================================================================
 const INDEX_SCHEMA_VERSION = 1;
-const INDEX_PARSER_VERSION = 1;
+const INDEX_PARSER_VERSION = 2;
 const MODEL_ATTR_SCHEMA_VERSION = 3;
+const CHECKPOINT_ATTR_REV = 1;
 const FULL_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 const INDEX_WRITE_INTERVAL_MS = 60 * 1000;
 const INDEX_DIRTY_THRESHOLD = 16;
@@ -941,6 +949,601 @@ const TRANSCRIPT_SKIP_DIRS = new Set(['steps', 'scratch', 'media', 'artifacts', 
 
 let testChunkSizeOverride = 0;
 let testMaxLineBytesOverride = 0;
+let testDisableNodeSqlite = false;
+let cachedNodeSqlite = undefined;
+
+function getNodeSqlite() {
+  if (testDisableNodeSqlite) return null;
+  if (cachedNodeSqlite !== undefined) return cachedNodeSqlite;
+  try {
+    const mod = require('node:sqlite');
+    cachedNodeSqlite = (mod && typeof mod.DatabaseSync === 'function') ? mod : null;
+  } catch {
+    cachedNodeSqlite = null;
+  }
+  return cachedNodeSqlite;
+}
+
+const DEFAULT_CHECKPOINT_PLACEHOLDER_MODELS = {
+  MODEL_PLACEHOLDER_M427: 'gemini-4-carbon-high',
+  MODEL_PLACEHOLDER_M437: 'gemini-4-carbon-medium',
+  MODEL_PLACEHOLDER_M438: 'gemini-4-carbon-low',
+  MODEL_PLACEHOLDER_M667: 'gemini-pro-orchestrator',
+  MODEL_PLACEHOLDER_M532: 'gemini-4-neon-high',
+  MODEL_PLACEHOLDER_M533: 'gemini-4-neon-medium',
+  MODEL_PLACEHOLDER_M534: 'gemini-4-neon-low',
+  MODEL_PLACEHOLDER_M535: 'gemini-4-neon-xhigh',
+  MODEL_PLACEHOLDER_M537: 'gemini-pro-orchestrator-neon',
+  MODEL_PLACEHOLDER_M525: 'gemini-4-hydrogen-high',
+  MODEL_PLACEHOLDER_M526: 'gemini-4-hydrogen-medium',
+  MODEL_PLACEHOLDER_M527: 'gemini-4-hydrogen-low',
+  MODEL_PLACEHOLDER_M528: 'gemini-4-hydrogen-xhigh',
+  MODEL_PLACEHOLDER_M530: 'gemini-4-hydrogen-tiered-high',
+  MODEL_PLACEHOLDER_M556: 'gemini-helium-high',
+  MODEL_PLACEHOLDER_M557: 'gemini-helium-medium',
+  MODEL_PLACEHOLDER_M558: 'gemini-helium-low',
+  MODEL_PLACEHOLDER_M559: 'gemini-helium-xhigh',
+  MODEL_PLACEHOLDER_M417: 'gemini-4-argon-high',
+  MODEL_PLACEHOLDER_M418: 'gemini-4-argon-medium',
+  MODEL_PLACEHOLDER_M419: 'gemini-4-argon-low',
+  MODEL_PLACEHOLDER_M681: 'gemini-pro-orchestrator-argon',
+  MODEL_PLACEHOLDER_M669: 'gemini-flash-worker-agy',
+  MODEL_PLACEHOLDER_M318: 'gemini-3.8-flash-high',
+  MODEL_PLACEHOLDER_M319: 'gemini-3.8-flash-medium',
+  MODEL_PLACEHOLDER_M320: 'gemini-3.8-flash-low',
+  MODEL_PLACEHOLDER_M298: 'gemini-3.8-flash',
+  MODEL_PLACEHOLDER_M322: 'gemini-3.1-pro',
+  MODEL_PLACEHOLDER_M47: 'gemini-2.5-pro',
+  MODEL_PLACEHOLDER_M400: 'claude-opus-5-5-low',
+  MODEL_PLACEHOLDER_M401: 'claude-opus-5-5-medium',
+  MODEL_PLACEHOLDER_M402: 'claude-opus-5-5-high',
+  MODEL_PLACEHOLDER_M403: 'claude-sonnet-5-5-low',
+  MODEL_PLACEHOLDER_M404: 'claude-sonnet-5-5-medium',
+  MODEL_PLACEHOLDER_M405: 'claude-sonnet-5-5-high',
+  MODEL_OPENAI_GPT_OSS_120B_MEDIUM: 'gpt-oss-120b-medium'
+};
+
+const NON_PLACEHOLDER_MODEL_ENUMS = {
+  312: 'gemini-2.5-flash',
+  342: 'gpt-oss-120b-medium'
+};
+
+const LABEL_EFFORT_RE = /\((xhigh|high|medium|low|minimal|ultra)\)\s*$/i;
+const HAS_EFFORT_SUFFIX_RE = /[-:](?:xhigh|high|medium|low|minimal|ultra|tiered|orchestrator|agy)$/i;
+
+function readProtoVarint(buf, pos) {
+  let val = 0n;
+  let shift = 0n;
+  const n = buf.length;
+  while (pos < n && shift < 70n) {
+    const b = buf[pos++];
+    val |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return [Number(val), pos];
+    shift += 7n;
+  }
+  return null;
+}
+
+function iterProtoFields(buf) {
+  const fields = [];
+  if (!buf || buf.length === 0) return fields;
+  const u8 = Buffer.isBuffer(buf)
+    ? buf
+    : (buf instanceof Uint8Array ? Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength) : Buffer.from(buf));
+  let pos = 0;
+  const n = u8.length;
+  while (pos < n) {
+    const tagRes = readProtoVarint(u8, pos);
+    if (!tagRes) break;
+    const tag = tagRes[0];
+    pos = tagRes[1];
+    const fnum = Math.floor(tag / 8);
+    const wtype = tag & 7;
+    if (fnum <= 0) break;
+    if (wtype === 0) {
+      const valRes = readProtoVarint(u8, pos);
+      if (!valRes) break;
+      fields.push([fnum, 0, valRes[0]]);
+      pos = valRes[1];
+    } else if (wtype === 2) {
+      const lenRes = readProtoVarint(u8, pos);
+      if (!lenRes) break;
+      const len = lenRes[0];
+      pos = lenRes[1];
+      if (len < 0 || pos + len > n) break;
+      fields.push([fnum, 2, u8.subarray(pos, pos + len)]);
+      pos += len;
+    } else if (wtype === 1) {
+      if (pos + 8 > n) break;
+      pos += 8;
+    } else if (wtype === 5) {
+      if (pos + 4 > n) break;
+      pos += 4;
+    } else {
+      break;
+    }
+  }
+  return fields;
+}
+
+function decodeCheckpointMetadataBlob(blob) {
+  if (!blob || blob.length === 0) return null;
+  let modelEnumId = null;
+  for (const [fn, wt, val] of iterProtoFields(blob)) {
+    if (fn === 9 && wt === 2) {
+      for (const [uf, uw, uval] of iterProtoFields(val)) {
+        if (uf === 1 && uw === 0 && uval > 0) {
+          modelEnumId = uval;
+        }
+      }
+    }
+  }
+  return modelEnumId !== null ? { modelEnumId } : null;
+}
+
+function decodeGenMetadataPlaceholderMapping(blob) {
+  if (!blob || blob.length === 0) return null;
+  let baseId = '';
+  let modelEnum = '';
+  let displayLabel = '';
+  for (const [fn, wt, val] of iterProtoFields(blob)) {
+    if (fn === 1 && wt === 2) {
+      for (const [sf, sw, sval] of iterProtoFields(val)) {
+        if (sw !== 2) continue;
+        if (sf === 19) {
+          baseId = sval.toString('utf8').trim();
+        } else if (sf === 20) {
+          let kStr = '';
+          let vStr = '';
+          for (const [kf, kw, kval] of iterProtoFields(sval)) {
+            if (kw === 2) {
+              if (kf === 1) kStr = kval.toString('utf8');
+              else if (kf === 2) vStr = kval.toString('utf8').trim();
+            }
+          }
+          if (kStr === 'model_enum' && vStr) modelEnum = vStr;
+        } else if (sf === 21) {
+          displayLabel = sval.toString('utf8').trim();
+        }
+      }
+    }
+  }
+  if (!modelEnum) return null;
+  return { modelEnum, baseId, displayLabel };
+}
+
+function resolveGenModelFromParts(modelEnum, baseId, displayLabel, cascadeModelConfigs = []) {
+  const ph = String(modelEnum || '').trim().toUpperCase();
+  const rawBase = String(baseId || '').trim();
+  const cleanBase = (rawBase && rawBase.toUpperCase() !== ph) ? rawBase : '';
+  const lbl = String(displayLabel || '').trim();
+  const isRoutedBase = cleanBase.includes('/') || cleanBase.includes(':');
+  if (isRoutedBase) {
+    if (lbl && isExternalProviderModel(lbl, cascadeModelConfigs)) return lbl;
+    return cleanBase;
+  }
+  if (lbl && isExternalProviderModel(lbl, cascadeModelConfigs)) return lbl;
+  if (ph && DEFAULT_CHECKPOINT_PLACEHOLDER_MODELS[ph]) {
+    return DEFAULT_CHECKPOINT_PLACEHOLDER_MODELS[ph];
+  }
+  if (cleanBase) {
+    const mEff = lbl ? lbl.match(LABEL_EFFORT_RE) : null;
+    const eff = mEff ? mEff[1].toLowerCase() : '';
+    if (eff && !HAS_EFFORT_SUFFIX_RE.test(cleanBase)) return `${cleanBase}-${eff}`;
+    return cleanBase;
+  }
+  if (lbl) return lbl;
+  return '';
+}
+
+function resolveCheckpointPlaceholderModel(placeholder, convEnumMap, cascadeModelConfigs = []) {
+  const ph = String(placeholder || '').trim().toUpperCase();
+  if (!ph) return '';
+  // 1. Per-conversation gen_metadata / generatorMetadata placeholder -> model map
+  if (convEnumMap && typeof convEnumMap.get === 'function') {
+    const hit = convEnumMap.get(ph);
+    if (hit) return hit;
+  }
+  // 2. attrCache.cascadeModelConfigs placeholder -> modelId / label map
+  if (Array.isArray(cascadeModelConfigs) && cascadeModelConfigs.length > 0) {
+    const cfg = cascadeModelConfigs.find(c =>
+      String(c?.placeholder || c?.modelOrAlias?.model || '').trim().toUpperCase() === ph
+    );
+    if (cfg) {
+      const cfgModel = resolveGenModelFromParts(ph, cfg.modelId || '', cfg.label || '', cascadeModelConfigs);
+      if (cfgModel) return cfgModel;
+    }
+  }
+  // 3. Built-in placeholder fallback map
+  if (DEFAULT_CHECKPOINT_PLACEHOLDER_MODELS[ph]) {
+    return DEFAULT_CHECKPOINT_PLACEHOLDER_MODELS[ph];
+  }
+  return '';
+}
+
+function resolveCheckpointModelFromEnumId(enumId, convEnumMap, cascadeModelConfigs = []) {
+  const eid = Number(enumId);
+  if (!Number.isFinite(eid) || eid <= 0) return '';
+  const intId = Math.floor(eid);
+  if (intId >= 1000) {
+    const placeholder = `MODEL_PLACEHOLDER_M${intId - 1000}`;
+    return resolveCheckpointPlaceholderModel(placeholder, convEnumMap, cascadeModelConfigs);
+  }
+  return NON_PLACEHOLDER_MODEL_ENUMS[intId] || '';
+}
+
+function readConversationCheckpointDbMeta(agDir, convId, cascadeModelConfigs = []) {
+  const stepEnumMap = new Map();
+  const convEnumMap = new Map();
+  if (!agDir || !convId) return { stepEnumMap, convEnumMap, dbFound: false };
+  const sqlite = getNodeSqlite();
+  if (!sqlite) return { stepEnumMap, convEnumMap, dbFound: false };
+  const dbPath = path.join(agDir, 'conversations', `${convId}.db`);
+  try {
+    if (!fs.existsSync(dbPath)) return { stepEnumMap, convEnumMap, dbFound: false };
+  } catch {
+    return { stepEnumMap, convEnumMap, dbFound: false };
+  }
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try { db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 1500;'); } catch {}
+    try {
+      const cpRows = db.prepare('SELECT idx, metadata FROM steps WHERE step_type = 23').all();
+      for (let i = 0; i < cpRows.length; i++) {
+        const row = cpRows[i];
+        const idx = Number(row?.idx);
+        if (!Number.isFinite(idx) || idx < 0 || !row?.metadata) continue;
+        const dec = decodeCheckpointMetadataBlob(row.metadata);
+        if (dec && dec.modelEnumId > 0) {
+          stepEnumMap.set(Math.floor(idx), dec.modelEnumId);
+        }
+      }
+    } catch {}
+    if (stepEnumMap.size > 0) {
+      try {
+        const gmRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
+        for (let i = 0; i < gmRows.length; i++) {
+          const row = gmRows[i];
+          if (!row?.data) continue;
+          const dec = decodeGenMetadataPlaceholderMapping(row.data);
+          if (dec && dec.modelEnum) {
+            const ph = dec.modelEnum.toUpperCase();
+            const resolved = resolveGenModelFromParts(ph, dec.baseId, dec.displayLabel, cascadeModelConfigs);
+            if (resolved) convEnumMap.set(ph, resolved);
+          }
+        }
+      } catch {}
+    }
+    return { stepEnumMap, convEnumMap, dbFound: true };
+  } catch {
+    return { stepEnumMap, convEnumMap, dbFound: false };
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
+    }
+  }
+}
+
+function resolveTranscriptCandidatePaths(agDir, convId, relKeys = []) {
+  const candidates = [];
+  const seen = new Set();
+  const addPath = fp => {
+    if (!fp || seen.has(fp)) return;
+    seen.add(fp);
+    candidates.push(fp);
+  };
+  if (Array.isArray(relKeys) && relKeys.length > 0) {
+    const geminiBase = path.dirname(agDir);
+    for (const rk of relKeys) {
+      if (!rk || typeof rk !== 'string') continue;
+      const fromBase = path.join(geminiBase, rk);
+      if (fs.existsSync(fromBase)) {
+        addPath(fromBase);
+      } else {
+        addPath(path.join(agDir, rk));
+      }
+    }
+  }
+  if (candidates.length === 0 && convId) {
+    addPath(path.join(agDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'));
+    addPath(path.join(agDir, 'brain', convId, 'transcript.jsonl'));
+  }
+  return candidates;
+}
+
+function extractTranscriptPlannerModels(agDir, convId, relKeys = []) {
+  const candidates = resolveTranscriptCandidatePaths(agDir, convId, relKeys);
+  const out = [];
+  for (const fp of candidates) {
+    try {
+      const st = fs.statSync(fp);
+      if (!st.isFile() || st.size <= 0 || st.size > 32 * 1024 * 1024) continue;
+      const lines = fs.readFileSync(fp, 'utf8').split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line || !line.includes('PLANNER_RESPONSE') || !line.includes('"model"')) continue;
+        try {
+          const obj = JSON.parse(line);
+          if (!obj || typeof obj !== 'object') continue;
+          const stepType = String(obj.type || obj.stepType || '');
+          const isPlanner = stepType === 'PLANNER_RESPONSE' || stepType === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' || Boolean(obj.plannerResponse);
+          if (!isPlanner) continue;
+          const meta = (obj.metadata && typeof obj.metadata === 'object') ? obj.metadata : obj;
+          const model = String(obj.model || meta.model || meta.generatorModel || obj.plannerResponse?.model || '').trim();
+          if (!model || model === 'unattributed') continue;
+          const rawIdx = obj.step_index ?? obj.stepIndex ?? meta.step_index ?? meta.stepIndex ?? meta.sourceTrajectoryStepInfo?.stepIndex;
+          const stepIndex = (rawIdx !== undefined && rawIdx !== null && Number.isFinite(Number(rawIdx)))
+            ? Math.floor(Number(rawIdx))
+            : i;
+          out.push({ stepIndex, model });
+        } catch {}
+      }
+    } catch {}
+  }
+  if (out.length > 1) out.sort((a, b) => a.stepIndex - b.stepIndex);
+  return out;
+}
+
+function findNearestPlannerModel(targetStepIndex, plannerModelSteps) {
+  if (!Array.isArray(plannerModelSteps) || plannerModelSteps.length === 0) return '';
+  const sorted = plannerModelSteps.slice().sort((a, b) => a.stepIndex - b.stepIndex);
+  const target = Number.isFinite(Number(targetStepIndex)) ? Number(targetStepIndex) : -1;
+  if (target >= 0) {
+    // Prefer immediately following PLANNER_RESPONSE (switching model then running /compact uses the newly selected model)
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].stepIndex > target && sorted[i].model && sorted[i].model !== 'unattributed') {
+        return sorted[i].model;
+      }
+    }
+    // Else immediately preceding PLANNER_RESPONSE
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      if (sorted[i].stepIndex < target && sorted[i].model && sorted[i].model !== 'unattributed') {
+        return sorted[i].model;
+      }
+    }
+  }
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    if (sorted[i].model && sorted[i].model !== 'unattributed') return sorted[i].model;
+  }
+  return '';
+}
+
+function populateConvEnumMapFromGeneratorMetadata(convEnumMap, metaRows, cascadeModelConfigs = []) {
+  if (!Array.isArray(metaRows) || metaRows.length === 0) return;
+  for (let i = 0; i < metaRows.length; i++) {
+    const cm = metaRows[i]?.chatModel;
+    if (!cm) continue;
+    const rawPh = String(cm.model || cm.usage?.model || '').trim().toUpperCase();
+    if (!rawPh.startsWith('MODEL_PLACEHOLDER_') && rawPh !== 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM') continue;
+    const resolved = resolveGenModelFromParts(
+      rawPh,
+      cm.responseModel || cm.usage?.responseModel || '',
+      cm.modelDisplayName || '',
+      cascadeModelConfigs
+    );
+    if (resolved) convEnumMap.set(rawPh, resolved);
+  }
+}
+
+function toAttrCacheModelKey(resolvedModel, cascadeModelConfigs = []) {
+  const m = String(resolvedModel || '').trim();
+  if (!m || m === 'unattributed') return 'unattributed';
+  const external = isExternalProviderModel(m, cascadeModelConfigs);
+  if (external) {
+    return resolveModelDisplayLabel(m, cascadeModelConfigs) || m;
+  }
+  return normalizeModelFamily(m, cascadeModelConfigs) || m;
+}
+
+function attributeConversationCheckpoints(agDir, convId, cpSteps, options = {}) {
+  if (!Array.isArray(cpSteps) || cpSteps.length === 0) return [];
+  const configs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
+  const dbMeta = readConversationCheckpointDbMeta(agDir, convId, configs);
+  const convEnumMap = new Map(dbMeta.convEnumMap);
+  if (Array.isArray(options.generatorMetadata) && options.generatorMetadata.length > 0) {
+    populateConvEnumMapFromGeneratorMetadata(convEnumMap, options.generatorMetadata, configs);
+  }
+
+  let cachedTranscriptPlannerModels = null;
+  const getFallbackPlannerModels = () => {
+    const combined = [];
+    if (Array.isArray(options.plannerModelSteps) && options.plannerModelSteps.length > 0) {
+      for (let i = 0; i < options.plannerModelSteps.length; i++) {
+        const s = options.plannerModelSteps[i];
+        if (s && s.model && s.model !== 'unattributed') combined.push(s);
+      }
+    }
+    if (cachedTranscriptPlannerModels === null) {
+      cachedTranscriptPlannerModels = extractTranscriptPlannerModels(agDir, convId, options.relKeys || []);
+    }
+    for (let i = 0; i < cachedTranscriptPlannerModels.length; i++) {
+      combined.push(cachedTranscriptPlannerModels[i]);
+    }
+    if (combined.length === 0 && Array.isArray(options.fallbackAttrModels)) {
+      for (let i = 0; i < options.fallbackAttrModels.length; i++) {
+        const s = options.fallbackAttrModels[i];
+        if (s && s.model && s.model !== 'unattributed') combined.push(s);
+      }
+    }
+    return combined;
+  };
+
+  const out = [];
+  const seenRids = new Set();
+  for (let i = 0; i < cpSteps.length; i++) {
+    const cp = cpSteps[i];
+    if (!cp || typeof cp !== 'object') continue;
+    const inp = Math.max(0, Number(cp.inputTokens) || 0);
+    const cac = Math.max(0, Number(cp.cacheReadTokens) || 0);
+    const outTok = Math.max(0, Number(cp.outputTokens) || 0);
+    if (inp + cac + outTok <= 0) continue;
+
+    const rawStepIdx = Number(cp.stepIndex);
+    const stepIndex = (Number.isFinite(rawStepIdx) && rawStepIdx >= 0) ? Math.floor(rawStepIdx) : i;
+    const rid = `cp:${stepIndex}`;
+    if (seenRids.has(rid)) continue;
+    seenRids.add(rid);
+
+    let model = '';
+    const hint = String(cp.modelHint || cp.model || '').trim();
+    if (hint) {
+      const upperHint = hint.toUpperCase();
+      if (upperHint.startsWith('MODEL_PLACEHOLDER_') || upperHint === 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM') {
+        model = resolveCheckpointPlaceholderModel(upperHint, convEnumMap, configs);
+      } else if (hint !== 'unattributed') {
+        model = hint;
+      }
+    }
+    if (!model && Number.isFinite(rawStepIdx) && rawStepIdx >= 0 && dbMeta.stepEnumMap.has(stepIndex)) {
+      model = resolveCheckpointModelFromEnumId(dbMeta.stepEnumMap.get(stepIndex), convEnumMap, configs);
+    }
+    if (!model) {
+      const neighbor = findNearestPlannerModel(stepIndex, getFallbackPlannerModels());
+      if (neighbor) {
+        const upperNeighbor = neighbor.toUpperCase();
+        model = (upperNeighbor.startsWith('MODEL_PLACEHOLDER_') || upperNeighbor === 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM')
+          ? (resolveCheckpointPlaceholderModel(upperNeighbor, convEnumMap, configs) || neighbor)
+          : neighbor;
+      }
+    }
+    if (!model) model = 'unattributed';
+
+    const createdAtMs = Number.isFinite(Number(cp.createdAtMs)) && Number(cp.createdAtMs) > 0
+      ? Math.round(Number(cp.createdAtMs))
+      : 0;
+    const dateKey = (typeof cp.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(cp.dateKey))
+      ? cp.dateKey
+      : (createdAtMs > 0 ? formatLocalDateKey(new Date(createdAtMs)) : '');
+
+    out.push({
+      stepIndex,
+      rid,
+      model,
+      modelKey: toAttrCacheModelKey(model, configs),
+      inputTokens: inp,
+      cacheReadTokens: cac,
+      outputTokens: outTok,
+      createdAtMs,
+      dateKey
+    });
+  }
+  return out;
+}
+
+function buildActiveSessionCheckpointSteps(steps = [], convId = '', options = {}) {
+  if (!Array.isArray(steps) || steps.length === 0) return [];
+  const home = options.homeDir || process.env.USERPROFILE || os.homedir();
+  const agDir = path.join(home, '.gemini', 'antigravity');
+  const configs = Array.isArray(options.cascadeModelConfigs) ? options.cascadeModelConfigs : [];
+  const rawCps = [];
+  const plannerModelSteps = [];
+
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    if (!s || typeof s !== 'object') continue;
+    const rawIdx = s.metadata?.sourceTrajectoryStepInfo?.stepIndex ?? s.stepIndex ?? s.step_index;
+    const stepIndex = (rawIdx !== undefined && rawIdx !== null && Number.isFinite(Number(rawIdx)))
+      ? Math.floor(Number(rawIdx))
+      : i;
+    const isCp = Boolean(s.checkpoint) || s.type === 'CHECKPOINT' || s.type === 'CORTEX_STEP_TYPE_CHECKPOINT';
+    if (isCp) {
+      if (s.checkpoint && s.checkpoint.intentOnly === true) continue;
+      const u = s.metadata?.modelUsage || s.metadata?.tokenUsage || s.metadata?.token_usage ||
+        s.metadata?.chatModel?.usage || s.chatModel?.usage ||
+        s.modelUsage || s.tokenUsage || s.token_usage || s.usage || null;
+      const inp = Math.max(0, Number(u?.inputTokens ?? u?.input_tokens) || 0);
+      const cac = Math.max(0, Number(u?.cacheReadTokens ?? u?.cache_read_tokens) || 0);
+      const outTok = Math.max(0, Number(u?.outputTokens ?? u?.output_tokens) || 0);
+      if (inp + cac + outTok <= 0) continue;
+      const rawTs = s.metadata?.createdAt || s.metadata?.created_at || s.createdAt || s.created_at || s.timestamp || null;
+      const iso = typeof parseProtoTimestampIso === 'function' ? parseProtoTimestampIso(rawTs) : '';
+      const tsMs = iso ? Date.parse(iso) : 0;
+      const createdAtMs = Number.isFinite(tsMs) && tsMs > 0 ? Math.round(tsMs) : 0;
+      const dateKey = createdAtMs > 0 ? formatLocalDateKey(new Date(createdAtMs)) : '';
+      const modelHint = String(u?.responseModel || u?.model || s.metadata?.generatorModel || '').trim();
+      rawCps.push({
+        stepIndex,
+        inputTokens: inp,
+        cacheReadTokens: cac,
+        outputTokens: outTok,
+        createdAtMs,
+        dateKey,
+        modelHint
+      });
+    } else if (s.plannerResponse || s.type === 'PLANNER_RESPONSE' || s.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+      const u = s.metadata?.chatModel?.usage || s.chatModel?.usage || s.metadata?.modelUsage || s.modelUsage || null;
+      const m = String(s.metadata?.generatorModel || u?.responseModel || u?.model || '').trim();
+      if (m && m !== 'unattributed') {
+        plannerModelSteps.push({ stepIndex, model: m });
+      }
+    }
+  }
+
+  if (Array.isArray(options.generatorMetadata)) {
+    for (let i = 0; i < options.generatorMetadata.length; i++) {
+      const g = options.generatorMetadata[i];
+      const cm = g?.chatModel;
+      if (!cm) continue;
+      const rawModel = String(cm.modelDisplayName || cm.responseModel || cm.usage?.responseModel || cm.usage?.model || cm.model || '').trim();
+      if (!rawModel || rawModel === 'unattributed') continue;
+      const indices = Array.isArray(g.stepIndices) ? g.stepIndices.map(Number).filter(Number.isFinite) : [];
+      const refIdx = indices.length > 0 ? Math.max(...indices) : Number(cm.chatStartMetadata?.startStepIndex);
+      if (Number.isFinite(refIdx)) {
+        plannerModelSteps.push({ stepIndex: Math.floor(refIdx), model: rawModel });
+      }
+    }
+  }
+
+  if (rawCps.length === 0) {
+    // Fallback: if trajectory steps had checkpoint entries without inline usage, try reading from transcript.jsonl
+    const hasCpStep = steps.some(s => s && (Boolean(s.checkpoint) || s.type === 'CHECKPOINT' || s.type === 'CORTEX_STEP_TYPE_CHECKPOINT'));
+    if (hasCpStep && convId) {
+      const candidates = resolveTranscriptCandidatePaths(agDir, convId);
+      for (const fp of candidates) {
+        try {
+          const st = fs.statSync(fp);
+          if (!st.isFile() || st.size <= 0 || st.size > 32 * 1024 * 1024) continue;
+          const lines = fs.readFileSync(fp, 'utf8').split(/\r?\n/);
+          for (let i = 0; i < lines.length; i++) {
+            const parsed = parseCheckpointStepLine(lines[i]);
+            if (!parsed || parsed.total <= 0) continue;
+            const ms = parsed.createdAt ? Date.parse(parsed.createdAt) : 0;
+            const createdAtMs = Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0;
+            const dateKey = createdAtMs > 0 ? formatLocalDateKey(new Date(createdAtMs)) : '';
+            rawCps.push({
+              stepIndex: parsed.stepIndex !== null ? parsed.stepIndex : i,
+              inputTokens: parsed.input,
+              cacheReadTokens: parsed.cache,
+              outputTokens: parsed.output,
+              createdAtMs,
+              dateKey,
+              modelHint: parsed.model || ''
+            });
+          }
+          if (rawCps.length > 0) break;
+        } catch {}
+      }
+    }
+  }
+
+  if (rawCps.length === 0) return [];
+  const attributed = attributeConversationCheckpoints(agDir, convId, rawCps, {
+    cascadeModelConfigs: configs,
+    generatorMetadata: options.generatorMetadata,
+    plannerModelSteps
+  });
+  return attributed.map(cp => ({
+    stepIndex: cp.stepIndex,
+    rid: cp.rid,
+    model: cp.model,
+    inputTokens: cp.inputTokens,
+    cacheReadTokens: cp.cacheReadTokens,
+    outputTokens: cp.outputTokens,
+    createdAtMs: cp.createdAtMs,
+    dateKey: cp.dateKey
+  }));
+}
 const indexStateByAgDir = new Map();
 const lastArchiveSigHashByPath = new Map();
 let cachedTokenHistoryEntry = null; // { home, at, hasModels, json, obj }
@@ -1067,6 +1670,56 @@ function parsePlannerStepLine(line) {
   }
 }
 
+function parseCheckpointStepLine(line) {
+  if (!line || typeof line !== 'string') return null;
+  if (!line.includes('CHECKPOINT')) return null;
+  if (!line.includes('"input_tokens"') && !line.includes('"output_tokens"') && !line.includes('"cache_read_tokens"') &&
+      !line.includes('"inputTokens"') && !line.includes('"outputTokens"') && !line.includes('"cacheReadTokens"')) {
+    return null;
+  }
+  try {
+    const obj = JSON.parse(line);
+    if (!obj || typeof obj !== 'object') return null;
+    const stepType = String(obj.type || obj.stepType || '');
+    const isCp = stepType === 'CHECKPOINT' || stepType === 'CORTEX_STEP_TYPE_CHECKPOINT' || Boolean(obj.checkpoint);
+    if (!isCp) return null;
+    if (obj.checkpoint && obj.checkpoint.intentOnly === true) return null;
+    const meta = (obj.metadata && typeof obj.metadata === 'object') ? obj.metadata : obj;
+    const createdAt = meta.created_at || meta.createdAt || obj.created_at || obj.createdAt || null;
+    const hasDirectUsage = target => Boolean(
+      target && typeof target === 'object' && (
+        target.input_tokens !== undefined || target.output_tokens !== undefined || target.cache_read_tokens !== undefined ||
+        target.inputTokens !== undefined || target.outputTokens !== undefined || target.cacheReadTokens !== undefined
+      )
+    );
+    const usage = meta.token_usage || meta.tokenUsage || meta.usage || meta.model_usage || meta.modelUsage ||
+      obj.token_usage || obj.tokenUsage || obj.usage || obj.checkpoint?.token_usage || obj.checkpoint?.usage ||
+      (hasDirectUsage(meta) ? meta : (hasDirectUsage(obj) ? obj : null));
+    if (!usage || typeof usage !== 'object') return null;
+    const inp = Math.max(0, Number(usage.input_tokens ?? usage.inputTokens ?? 0) || 0);
+    const outp = Math.max(0, Number(usage.output_tokens ?? usage.outputTokens ?? 0) || 0);
+    const cap = Math.max(0, Number(usage.cache_read_tokens ?? usage.cacheReadTokens ?? 0) || 0);
+    const tot = inp + outp + cap;
+    if (tot <= 0) return null;
+    const rawStep = obj.step_index ?? obj.stepIndex ?? meta.step_index ?? meta.stepIndex ?? meta.sourceTrajectoryStepInfo?.stepIndex;
+    const stepIndex = (rawStep !== undefined && rawStep !== null && Number.isFinite(Number(rawStep)))
+      ? Math.floor(Number(rawStep))
+      : null;
+    const model = String(obj.model || meta.model || meta.generatorModel || usage.responseModel || usage.model || '').trim();
+    return {
+      stepIndex,
+      createdAt,
+      input: inp,
+      output: outp,
+      cache: cap,
+      total: tot,
+      ...(model ? { model } : {})
+    };
+  } catch {
+    return null;
+  }
+}
+
 function extractLineStepDate(line) {
   if (!line || line.length < 20 || (!line.includes('"created_at"') && !line.includes('"createdAt"'))) return null;
   try {
@@ -1175,6 +1828,7 @@ function createSegmentAccumulator(convId, initialPrompt = '') {
     convId: convId || null,
     dailyByIdx: new Map(), // dateIdx -> [total, input, output, cache, steps]
     ps: [],                // flat [inp, cac, out, dateIdx, ...]
+    cp: [],                // flat [stepIndex, inp, cac, out, dateIdx, tsMs, ...]
     sd: [],                // run-length [startStep, runLen, dateIdx, ...]
     fb: -1,                // last dated line dateIdx, or -1
     fp: initialPrompt || ''
@@ -1191,6 +1845,9 @@ function cloneCommittedToAccumulator(indexObj, prev, convId) {
   }
   if (Array.isArray(prev.ps)) {
     for (let i = 0; i < prev.ps.length; i++) acc.ps.push(prev.ps[i]);
+  }
+  if (Array.isArray(prev.cp)) {
+    for (let i = 0; i < prev.cp.length; i++) acc.cp.push(prev.cp[i]);
   }
   if (Array.isArray(prev.sd)) {
     for (let i = 0; i < prev.sd.length; i++) acc.sd.push(prev.sd[i]);
@@ -1230,7 +1887,9 @@ function processTranscriptLine(line, acc, indexObj, hasPriorPrompt) {
       }
     }
   }
-  const parsed = parsePlannerStepLine(line);
+  const parsedPlanner = parsePlannerStepLine(line);
+  const parsedCp = parsedPlanner ? null : parseCheckpointStepLine(line);
+  const parsed = parsedPlanner || parsedCp;
   if (parsed && parsed.total > 0 && parsed.createdAt) {
     const d = new Date(parsed.createdAt);
     if (!Number.isNaN(d.getTime())) {
@@ -1239,7 +1898,18 @@ function processTranscriptLine(line, acc, indexObj, hasPriorPrompt) {
       if (dIdx >= 0) {
         acc.fb = dIdx;
         if (acc.convId) {
-          acc.ps.push(parsed.input, parsed.cache, parsed.output, dIdx);
+          if (parsedPlanner) {
+            acc.ps.push(parsed.input, parsed.cache, parsed.output, dIdx);
+          } else {
+            acc.cp.push(
+              parsed.stepIndex !== null ? parsed.stepIndex : -1,
+              parsed.input,
+              parsed.cache,
+              parsed.output,
+              dIdx,
+              Math.round(d.getTime())
+            );
+          }
         }
         let bucket = acc.dailyByIdx.get(dIdx);
         if (!bucket) {
@@ -1405,10 +2075,11 @@ function finalizeParserToEntry(state, acc, indexObj, convId, st) {
       const tailAcc = createSegmentAccumulator(convId, '');
       processTranscriptLine(remBuf.toString('utf8'), tailAcc, indexObj, Boolean(acc.fp));
       const td = packDailyMap(tailAcc.dailyByIdx);
-      if (td.length > 0 || tailAcc.ps.length > 0 || tailAcc.sd.length > 0 || tailAcc.fb >= 0 || tailAcc.fp) {
+      if (td.length > 0 || tailAcc.ps.length > 0 || tailAcc.cp.length > 0 || tailAcc.sd.length > 0 || tailAcc.fb >= 0 || tailAcc.fp) {
         tailObj = {
           d: td,
           ps: tailAcc.ps,
+          ...(tailAcc.cp.length > 0 ? { cp: tailAcc.cp } : {}),
           sd: tailAcc.sd,
           fb: tailAcc.fb,
           fp: tailAcc.fp || ''
@@ -1436,6 +2107,7 @@ function finalizeParserToEntry(state, acc, indexObj, convId, st) {
     fp: acc.fp || '',
     d: packDailyMap(acc.dailyByIdx),
     ps: acc.ps,
+    ...(acc.cp.length > 0 ? { cp: acc.cp } : {}),
     sd: acc.sd,
     t: tailObj
   };
@@ -1812,6 +2484,17 @@ function expandPlannerStepsFlat(psFlat, dates) {
   return out;
 }
 
+function expandCheckpointStepsFlat(cpFlat, dates) {
+  const out = [];
+  if (!Array.isArray(cpFlat)) return out;
+  for (let i = 0; i + 5 < cpFlat.length; i += 6) {
+    const dk = dates[cpFlat[i + 4]];
+    if (!dk) continue;
+    out.push([cpFlat[i], cpFlat[i + 1], cpFlat[i + 2], cpFlat[i + 3], dk, cpFlat[i + 5]]);
+  }
+  return out;
+}
+
 function isHostBrainRelKey(relKey) {
   if (!relKey || typeof relKey !== 'string') return true;
   return !relKey.startsWith('antigravity-cli/') && !relKey.startsWith('antigravity_cli/');
@@ -1826,6 +2509,7 @@ function createConvMetaRecord(entry, dates, relKey = '') {
 
   const rawEntries = [entry];
   let expandedPs = null;
+  let expandedCp = null;
   let expandedSd = null;
 
   const rec = {
@@ -1849,6 +2533,20 @@ function createConvMetaRecord(entry, dates, relKey = '') {
         }
       }
       return expandedPs;
+    },
+    get checkpointSteps() {
+      if (!expandedCp) {
+        expandedCp = [];
+        for (const e of rawEntries) {
+          const cCp = expandCheckpointStepsFlat(e.cp, dates);
+          for (let i = 0; i < cCp.length; i++) expandedCp.push(cCp[i]);
+          if (e.t?.cp?.length) {
+            const tCp = expandCheckpointStepsFlat(e.t.cp, dates);
+            for (let i = 0; i < tCp.length; i++) expandedCp.push(tCp[i]);
+          }
+        }
+      }
+      return expandedCp;
     },
     get stepDates() {
       if (!expandedSd) {
@@ -1879,6 +2577,7 @@ function createConvMetaRecord(entry, dates, relKey = '') {
         if (nFp) rec.firstPrompt = nFp;
       }
       expandedPs = null;
+      expandedCp = null;
       expandedSd = null;
     }
   };
@@ -2695,9 +3394,7 @@ function matchPlannerStepsDates(usageTuples, plannerSteps, stepDates, fallbackDa
 }
 
 function extractTranscriptStepTimestampsMs(agDir, convId, relKeys = []) {
-  const candidates = Array.isArray(relKeys) && relKeys.length > 0
-    ? relKeys.map(rk => path.join(agDir, rk))
-    : [path.join(agDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')];
+  const candidates = resolveTranscriptCandidatePaths(agDir, convId, relKeys);
   const out = [];
   for (const fp of candidates) {
     try {
@@ -2924,8 +3621,10 @@ function persistModelAttributionDiskCache(attrPath, attrCache, convTranscriptMet
             }
             const tMeta = convTranscriptMeta?.get?.(cid);
             if (tMeta && localEntry.tSize === tMeta.size && localEntry.tMtime === tMeta.mtimeMs) {
-              mergedConvs[cid] = localEntry;
-            } else if ((localEntry.tSize || 0) >= (diskEntry.tSize || 0)) {
+              if ((localEntry.cpRev || 0) >= (diskEntry.cpRev || 0) || diskEntry.tSize !== tMeta.size || diskEntry.tMtime !== tMeta.mtimeMs) {
+                mergedConvs[cid] = localEntry;
+              }
+            } else if ((localEntry.tSize || 0) > (diskEntry.tSize || 0) || ((localEntry.tSize || 0) === (diskEntry.tSize || 0) && (localEntry.cpRev || 0) >= (diskEntry.cpRev || 0))) {
               mergedConvs[cid] = localEntry;
             }
           }
@@ -2968,7 +3667,10 @@ function aggregateModelDailyFromAttrCache(attrCache) {
       const it = items[i];
       if (!Array.isArray(it) || it.length < 6) continue;
       const [rid, rawOrKey, dateKey, inpRaw, cacRaw, outRaw] = it;
-      const dedupKey = rid || `${convId}:${i}:${dateKey}:${inpRaw}:${outRaw}`;
+      const ridStr = typeof rid === 'string' ? rid : '';
+      const dedupKey = (ridStr && (ridStr.startsWith('cp:') || ridStr.startsWith('idx:')))
+        ? `${convId}:${ridStr}`
+        : (ridStr || `${convId}:${i}:${dateKey}:${inpRaw}:${outRaw}`);
       if (seenRids.has(dedupKey)) continue;
       seenRids.add(dedupKey);
       if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
@@ -3146,6 +3848,11 @@ function buildSessionHierarchyAndRollups(scanCtx, attrCache) {
       const pSteps = tMeta.plannerSteps;
       for (let i = 0; i < pSteps.length; i++) {
         const [inp, cac, out, dateKey] = pSteps[i];
+        addTurn('unattributed', dateKey, Math.max(0, Number(inp) || 0), Math.max(0, Number(cac) || 0), Math.max(0, Number(out) || 0));
+      }
+      const cpSteps = tMeta.checkpointSteps;
+      for (let i = 0; i < cpSteps.length; i++) {
+        const [, inp, cac, out, dateKey] = cpSteps[i];
         addTurn('unattributed', dateKey, Math.max(0, Number(inp) || 0), Math.max(0, Number(cac) || 0), Math.max(0, Number(out) || 0));
       }
     }
@@ -3601,7 +4308,8 @@ function collectTokenHistory(options = {}) {
   const scanCtx = scanLocalTranscriptsAndArchive(home, options);
   lastScanStats = scanCtx.stats;
   const attrCache = loadModelAttributionDiskCache(scanCtx.attrPath, scanCtx.legacyAttrPath);
-  if (attrCache.migratedFromV2 && !fs.existsSync(scanCtx.attrPath)) {
+  const backfilled = backfillAttrCacheCheckpoints(scanCtx, attrCache);
+  if (backfilled || (attrCache.migratedFromV2 && !fs.existsSync(scanCtx.attrPath))) {
     persistModelAttributionDiskCache(scanCtx.attrPath, attrCache, scanCtx.convTranscriptMeta);
   }
   const out = finalizeTokenHistoryOutput(scanCtx, attrCache);
@@ -3630,10 +4338,91 @@ function hasNonEmptyHostConvFile(agDir, convId) {
 function hasLocalConversationRecords(agDir, convId, tMeta, prev) {
   if (Array.isArray(prev?.items) && prev.items.length > 0) return true;
   if (Array.isArray(tMeta?.plannerSteps) && tMeta.plannerSteps.length > 0) return true;
+  if (Array.isArray(tMeta?.checkpointSteps) && tMeta.checkpointSteps.length > 0) return true;
   if (Array.isArray(tMeta?.stepDates) && tMeta.stepDates.length > 0) return true;
   if (tMeta?.firstPrompt) return true;
   if ((tMeta?.size || 0) > 2) return true;
   return hasNonEmptyHostConvFile(agDir, convId);
+}
+
+function buildCheckpointAttrTuples(agDir, convId, tMeta, options = {}) {
+  const rawCps = Array.isArray(tMeta?.checkpointSteps) ? tMeta.checkpointSteps : [];
+  if (rawCps.length === 0) return [];
+  const cpInputs = rawCps.map((row, idx) => ({
+    stepIndex: row[0] >= 0 ? row[0] : idx,
+    inputTokens: row[1],
+    cacheReadTokens: row[2],
+    outputTokens: row[3],
+    dateKey: row[4],
+    createdAtMs: row[5]
+  }));
+  const attributed = attributeConversationCheckpoints(agDir, convId, cpInputs, {
+    cascadeModelConfigs: options.cascadeModelConfigs,
+    generatorMetadata: options.generatorMetadata,
+    plannerModelSteps: options.plannerModelSteps,
+    fallbackAttrModels: options.fallbackAttrModels,
+    relKeys: tMeta?.relKeys || []
+  });
+  return attributed.map(cp => (
+    cp.createdAtMs > 0
+      ? [cp.rid, cp.modelKey, cp.dateKey, cp.inputTokens, cp.cacheReadTokens, cp.outputTokens, cp.createdAtMs]
+      : [cp.rid, cp.modelKey, cp.dateKey, cp.inputTokens, cp.cacheReadTokens, cp.outputTokens]
+  ));
+}
+
+function extractFallbackAttrModelsFromItems(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const out = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!Array.isArray(it) || it.length < 2) continue;
+    const rid = String(it[0] || '');
+    const model = String(it[1] || '').trim();
+    if (!model || model === 'unattributed' || rid.startsWith('cp:')) continue;
+    let stepIndex = i;
+    const m = rid.match(/^idx:\d+:([\d,]+)$/);
+    if (m && m[1]) {
+      const nums = m[1].split(',').map(Number).filter(Number.isFinite);
+      if (nums.length > 0) stepIndex = Math.max(...nums);
+    }
+    out.push({ stepIndex, model });
+  }
+  return out;
+}
+
+function backfillAttrCacheCheckpoints(scanCtx, attrCache, skipConvIds = null) {
+  if (!scanCtx || !attrCache || !attrCache.conversations) return false;
+  let dirty = false;
+  const configs = Array.isArray(attrCache.cascadeModelConfigs) ? attrCache.cascadeModelConfigs : [];
+  for (const [convId, tMeta] of scanCtx.convTranscriptMeta.entries()) {
+    if (skipConvIds && skipConvIds.has(convId)) continue;
+    const prev = attrCache.conversations[convId];
+    if (!prev || typeof prev !== 'object') continue;
+    if ((Number(prev.cpRev) || 0) >= CHECKPOINT_ATTR_REV) continue;
+    if (prev.tSize !== tMeta.size || prev.tMtime !== tMeta.mtimeMs) continue;
+    const cpRaw = Array.isArray(tMeta.checkpointSteps) ? tMeta.checkpointSteps : [];
+    const baseItems = Array.isArray(prev.items)
+      ? prev.items.filter(it => !(Array.isArray(it) && typeof it[0] === 'string' && it[0].startsWith('cp:')))
+      : [];
+    if (cpRaw.length > 0) {
+      const cpTuples = buildCheckpointAttrTuples(scanCtx.agDir, convId, tMeta, {
+        cascadeModelConfigs: configs,
+        fallbackAttrModels: extractFallbackAttrModelsFromItems(baseItems)
+      });
+      attrCache.conversations[convId] = {
+        ...prev,
+        cpRev: CHECKPOINT_ATTR_REV,
+        items: baseItems.concat(cpTuples)
+      };
+    } else {
+      attrCache.conversations[convId] = {
+        ...prev,
+        cpRev: CHECKPOINT_ATTR_REV
+      };
+    }
+    dirty = true;
+  }
+  return dirty;
 }
 
 async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
@@ -3676,8 +4465,8 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
         const prevEmptyDespiteLocalSteps = Boolean(
           prev &&
           (!Array.isArray(prev.items) || prev.items.length === 0) &&
-          Array.isArray(tMeta.plannerSteps) &&
-          tMeta.plannerSteps.length > 0
+          ((Array.isArray(tMeta.plannerSteps) && tMeta.plannerSteps.length > 0) ||
+            (Array.isArray(tMeta.checkpointSteps) && tMeta.checkpointSteps.length > 0))
         );
         const needsRefresh = options.forceModelRescan === true ||
           !prev ||
@@ -3769,25 +4558,52 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
                 ? [u.rid, u.modelKey, dk, u.inp, u.cac, u.out, resolvedTs]
                 : [u.rid, u.modelKey, dk, u.inp, u.cac, u.out];
             });
-            if (items.length > 0) {
+            const plannerModelSteps = [];
+            for (let pi = 0; pi < usageTuples.length; pi++) {
+              const u = usageTuples[pi];
+              if (!u.modelKey || u.modelKey === 'unattributed') continue;
+              const indices = Array.isArray(u.stepIndices) ? u.stepIndices.map(Number).filter(Number.isFinite) : [];
+              const refIdx = indices.length > 0 ? Math.max(...indices) : Number(u.startStepIndex);
+              if (Number.isFinite(refIdx)) {
+                plannerModelSteps.push({ stepIndex: Math.floor(refIdx), model: u.modelKey });
+              }
+            }
+            const cpTuples = buildCheckpointAttrTuples(scanCtx.agDir, convId, tMeta, {
+              cascadeModelConfigs: attrCache.cascadeModelConfigs,
+              generatorMetadata: metaRows,
+              plannerModelSteps
+            });
+            const prev = attrCache.conversations[convId];
+            const prevHasPlannerItems = Boolean(
+              Array.isArray(prev?.items) &&
+              prev.items.some(it => Array.isArray(it) && !(typeof it[0] === 'string' && it[0].startsWith('cp:')))
+            );
+            const localHasPlannerSteps = Array.isArray(tMeta?.plannerSteps) && tMeta.plannerSteps.length > 0;
+            const mergedItems = cpTuples.length > 0 ? items.concat(cpTuples) : items;
+            if (items.length === 0 && (prevHasPlannerItems || localHasPlannerSteps)) {
+              deferredConvIds.add(convId);
+              attrIncomplete = true;
+            } else if (mergedItems.length > 0) {
               attrCache.conversations[convId] = {
                 tSize: tMeta.size,
                 tMtime: tMeta.mtimeMs,
-                items
+                cpRev: CHECKPOINT_ATTR_REV,
+                items: mergedItems
               };
               attrDirty = true;
             } else {
-              const prev = attrCache.conversations[convId];
               const prevHasItems = Array.isArray(prev?.items) && prev.items.length > 0;
-              const hasPlannerSteps = Array.isArray(tMeta?.plannerSteps) && tMeta.plannerSteps.length > 0;
+              const hasAnyLocalSteps = localHasPlannerSteps ||
+                (Array.isArray(tMeta?.checkpointSteps) && tMeta.checkpointSteps.length > 0);
               const localNonEmpty = hasLocalConversationRecords(scanCtx.agDir, convId, tMeta, prev);
-              if (prevHasItems || hasPlannerSteps || (metaRows.length === 0 && localNonEmpty)) {
+              if (prevHasItems || hasAnyLocalSteps || (metaRows.length === 0 && localNonEmpty)) {
                 deferredConvIds.add(convId);
                 attrIncomplete = true;
               } else {
                 attrCache.conversations[convId] = {
                   tSize: tMeta.size,
                   tMtime: tMeta.mtimeMs,
+                  cpRev: CHECKPOINT_ATTR_REV,
                   items: []
                 };
                 attrDirty = true;
@@ -3816,6 +4632,10 @@ async function runTokenHistoryJobInThread(options = {}, useSyncFs = false) {
         }
       }
     }
+  }
+
+  if (backfillAttrCacheCheckpoints(scanCtx, attrCache, deferredConvIds)) {
+    attrDirty = true;
   }
 
   if (liveRescanCompleted) {
@@ -4266,7 +5086,8 @@ async function collectJsonAsync(origin, id, options = {}) {
         cascadeId: id,
         options: {
           force: Boolean(options.force),
-          csrfToken: typeof options.csrfToken === 'string' ? options.csrfToken : undefined
+          csrfToken: typeof options.csrfToken === 'string' ? options.csrfToken : undefined,
+          ...(options.homeDir ? { homeDir: options.homeDir } : {})
         }
       });
       if (!msg.ok) {
@@ -4306,6 +5127,7 @@ const __test = {
     workerModeOverride = 'auto';
     testChunkSizeOverride = 0;
     testMaxLineBytesOverride = 0;
+    testDisableNodeSqlite = false;
     filesCache.clear();
     conversations.clear();
   },
@@ -4318,6 +5140,9 @@ const __test = {
   },
   setMaxLineBufferBytes(bytes) {
     testMaxLineBytesOverride = Math.max(0, Number(bytes) || 0);
+  },
+  setDisableNodeSqlite(flag) {
+    testDisableNodeSqlite = Boolean(flag);
   },
   getLastScanStats() {
     return lastScanStats;
@@ -4339,11 +5164,21 @@ module.exports = {
   pollGeneratorMetadataJsonAsync,
   ALLOWED_LS_METHODS,
   parsePlannerStepLine,
+  parseCheckpointStepLine,
+  canonicalizeTurnRid,
+  decodeCheckpointMetadataBlob,
+  decodeGenMetadataPlaceholderMapping,
+  resolveCheckpointModelFromEnumId,
+  readConversationCheckpointDbMeta,
+  attributeConversationCheckpoints,
+  buildActiveSessionCheckpointSteps,
   scanFiles,
   pythonScan,
   resolvePython,
   resolvePythonAsync,
   shutdownCollectorWorker,
+  INDEX_PARSER_VERSION,
+  CHECKPOINT_ATTR_REV,
   MODEL_ATTR_SCHEMA_VERSION,
   __test
 };

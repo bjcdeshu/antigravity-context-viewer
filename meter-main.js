@@ -92,7 +92,7 @@ exports.ensureProxyEnvironment = ensureProxyEnvironment;
 
 let cachedMeterSource = '';
 let cachedMeterMtimeKey = '';
-let cachedMeterVersion = '3.5.1';
+let cachedMeterVersion = '3.5.2';
 function getMeterSource(forceReload = false) {
   try {
     const corePath = path.join(activeRuntimeRoot, 'meter-core.js');
@@ -214,6 +214,41 @@ function invalidateSharedRecentTurnsCache() {
   lastRecentDeferredConvIds = null;
 }
 let ledgerReconcileChain = Promise.resolve();
+
+function formatLocalDateKeyMain(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function normalizeLiveTurnRowForMain(row) {
+  if (!row || typeof row !== 'object') return null;
+  const rid = String(row.rid || '').trim();
+  const rawModel = String(row.rawModel ?? row.model ?? '').trim();
+  if (!rid || !rawModel) return null;
+  const input = Math.max(0, Number(row.input ?? row.inputTokens) || 0);
+  const cache = Math.max(0, Number(row.cache ?? row.cacheReadTokens) || 0);
+  const output = Math.max(0, Number(row.output ?? row.outputTokens) || 0);
+  if (input + cache + output <= 0) return null;
+  const rawTs = Number(row.stepTimestampMs ?? row.createdAtMs);
+  const stepTimestampMs = Number.isFinite(rawTs) && rawTs > 0 ? Math.round(rawTs) : 0;
+  let dateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(row.dateKey || '')) ? String(row.dateKey) : '';
+  if (!dateKey && stepTimestampMs > 0) {
+    const dt = new Date(stepTimestampMs);
+    if (!Number.isNaN(dt.getTime())) dateKey = formatLocalDateKeyMain(dt);
+  }
+  return {
+    rid,
+    rawModel,
+    input,
+    cache,
+    output,
+    ...(dateKey ? { dateKey } : {}),
+    ...(stepTimestampMs > 0 ? { stepTimestampMs } : {})
+  };
+}
+exports.normalizeLiveTurnRowForMain = normalizeLiveTurnRowForMain;
 
 function parseSlotIdToStatusFields(slotId) {
   const s = String(slotId || '');
@@ -1008,9 +1043,11 @@ function registerIpcOnce() {
       if (!canBillApiKey && !canBillTeam) {
         return { ok: true, store: toPublicApiKeyLedgers(readPersistedApiKeyLedgers()) };
       }
+      const rawRows = Array.isArray(payload.rows) ? payload.rows : [];
+      const normalizedRows = rawRows.map(normalizeLiveTurnRowForMain).filter(Boolean);
       const liveTurns = extractGeminiTurnsFromLiveRows(
         String(payload.convId || ''),
-        Array.isArray(payload.rows) ? payload.rows : [],
+        normalizedRows,
         lastCascadeModelConfigs
       );
       if (liveTurns.length === 0) {

@@ -2579,3 +2579,467 @@ test('v3.5.0: Managed Team quota capsule (7d ~pct% / 7d $spent), Carbon 1x/3x to
   assert.equal(typeof coldRecordedPayload?.observedAt, 'number', 'Renderer must forward observedAt over IPC');
   apiCold.dispose();
 });
+
+test('v3.5.2: #session-cost-summary includes CHECKPOINT compactions alongside PLANNER_RESPONSE without polluting sessionSteps, survives requestPoll, and resets on convId switch', async () => {
+  let fakeNow = Date.parse('2026-12-19T10:00:00Z');
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
+  const todayKey = `${new FakeDate().getFullYear()}-${String(new FakeDate().getMonth() + 1).padStart(2, '0')}-${String(new FakeDate().getDate()).padStart(2, '0')}`;
+  const cpStep = {
+    stepIndex: 2058,
+    rid: 'cp:2058',
+    model: 'gemini-4-carbon-high',
+    inputTokens: 200000,
+    cacheReadTokens: 300000,
+    outputTokens: 5000,
+    createdAtMs: fakeNow - 10000,
+    dateKey: todayKey
+  };
+  const s = session();
+  s.checkpointSteps = [cpStep];
+
+  const h = harness(s, FakeDate);
+  const api = h.sandbox.__AGContextMeter;
+  api.setPricingMode('standard');
+
+  // 1) Initial scan delivers checkpointSteps; initial requestPoll delivers PLANNER_RESPONSE at step 2055
+  h.finishScan(0);
+  h.pending[0].resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [{
+        stepIndices: [2055],
+        chatModel: {
+          responseModel: 'gemini-4-neon-high',
+          usage: { responseId: 'p1', inputTokens: 100000, cacheReadTokens: 100000, outputTokens: 2000 }
+        }
+      }]
+    })
+  });
+  await h.flush();
+
+  // Compute expected combined cost via core.calculateSessionCost
+  const plannerTurn = { absIdx: 0, rawModel: 'gemini-4-neon-high', input: 100000, cache: 100000, output: 2000, dateKey: todayKey };
+  const checkpointTurn = { absIdx: 1, rawModel: 'gemini-4-carbon-high', input: 200000, cache: 300000, output: 5000, dateKey: todayKey };
+  const expectedCombined = core.calculateSessionCost([plannerTurn, checkpointTurn], { pricingMode: 'standard' });
+  const expectedPlannerOnly = core.calculateSessionCost([plannerTurn], { pricingMode: 'standard' });
+  assert.ok(expectedCombined.totalCostUSD > expectedPlannerOnly.totalCostUSD, 'Checkpoint must add material USD cost');
+
+  // Verify dedicated state isolation: sessionSteps holds only PLANNER_RESPONSE; sessionCheckpointSteps holds cp:2058
+  assert.equal(api.getSessionStepsForTest().length, 1);
+  assert.equal(api.getSessionStepsForTest()[0].rid, 'p1');
+  assert.equal(api.getSessionCheckpointStepsForTest().length, 1);
+  assert.equal(api.getSessionCheckpointStepsForTest()[0].rid, 'cp:2058');
+
+  // Verify #session-cost-summary renders combined USD, 2 turns, both models, and lastTurnCostUSD = checkpoint (step 2058 > 2055)
+  assert.equal(h.elements.get('sess-cost-total').textContent, `≈ $${expectedCombined.totalCostUSD.toFixed(2)}`);
+  assert.equal(h.elements.get('sess-cost-last').textContent, `≈ $${expectedCombined.lastTurnCostUSD.toFixed(2)}`);
+  assert.match(h.elements.get('sess-cost-meta-left').textContent, /^2 轮请求/);
+  assert.match(h.elements.get('sess-cost-meta-left').textContent, /Carbon/);
+  assert.match(h.elements.get('sess-cost-meta-left').textContent, /Neon/);
+
+  // 2) Subsequent requestPoll adds a post-compaction PLANNER_RESPONSE at step 2060 -> must NOT wipe out cp:2058!
+  fakeNow += 5000;
+  h.tick();
+  h.pending[h.pending.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [
+        {
+          stepIndices: [2055],
+          chatModel: {
+            responseModel: 'gemini-4-neon-high',
+            usage: { responseId: 'p1', inputTokens: 100000, cacheReadTokens: 100000, outputTokens: 2000 }
+          }
+        },
+        {
+          stepIndices: [2060],
+          chatModel: {
+            responseModel: 'gemini-4-neon-high',
+            usage: { responseId: 'p2', inputTokens: 50000, cacheReadTokens: 0, outputTokens: 1000 }
+          }
+        }
+      ]
+    })
+  });
+  await h.flush();
+
+  const plannerTurn2 = { absIdx: 2, rawModel: 'gemini-4-neon-high', input: 50000, cache: 0, output: 1000, dateKey: todayKey };
+  const expectedAfterPoll2 = core.calculateSessionCost([plannerTurn, checkpointTurn, plannerTurn2], { pricingMode: 'standard' });
+  assert.equal(api.getSessionCheckpointStepsForTest().length, 1, 'Subsequent requestPoll must preserve sessionCheckpointSteps');
+  assert.equal(h.elements.get('sess-cost-total').textContent, `≈ $${expectedAfterPoll2.totalCostUSD.toFixed(2)}`);
+  assert.equal(h.elements.get('sess-cost-last').textContent, `≈ $${expectedAfterPoll2.lastTurnCostUSD.toFixed(2)}`, 'Last turn cost must update to step 2060 planner turn');
+  assert.match(h.elements.get('sess-cost-meta-left').textContent, /^3 轮请求/);
+
+  // 3) Rewind pruning: if requestPoll shrinks back to only step 2050 (< step 2055, pruning p2 at 2060 and p1 at 2055), cp:2058 is excluded until fresh scan
+  fakeNow += 5000;
+  h.tick();
+  h.pending[h.pending.length - 1].resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [
+        {
+          stepIndices: [2050],
+          chatModel: {
+            responseModel: 'gemini-4-neon-high',
+            usage: { responseId: 'p0', inputTokens: 50000, cacheReadTokens: 0, outputTokens: 1000 }
+          }
+        }
+      ]
+    })
+  });
+  await h.flush();
+  const expectedRewound = core.calculateSessionCost([{ absIdx: 0, rawModel: 'gemini-4-neon-high', input: 50000, cache: 0, output: 1000, dateKey: todayKey }], { pricingMode: 'standard' });
+  assert.equal(h.elements.get('sess-cost-total').textContent, `≈ $${expectedRewound.totalCostUSD.toFixed(2)}`, 'Rewind pruning must exclude checkpoints beyond pruned trajectory step');
+
+  // 4) Switching convId clears sessionCheckpointSteps cleanly with zero cross-chat contamination
+  h.sandbox.location.pathname = '/c/22222222-2222-2222-2222-222222222222';
+  h.tick();
+  assert.equal(api.getSessionCheckpointStepsForTest().length, 0);
+  assert.equal(h.elements.get('sess-cost-total').textContent, '—');
+
+  api.dispose();
+});
+
+test('v3.5.2: sessionCheckpointSteps never alter post-/compact context ring (applyPostCompactionContext) or tok/s speed pill', async () => {
+  let fakeNow = Date.parse('2026-12-19T10:30:00Z');
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
+  const todayKey = `${new FakeDate().getFullYear()}-${String(new FakeDate().getMonth() + 1).padStart(2, '0')}-${String(new FakeDate().getDate()).padStart(2, '0')}`;
+  const s = session();
+  s.compactionCount = 1;
+  s.lastCompactionFreedTokens = 0;
+  s.lastCheckpointDone = true;
+  s.lastCheckpointStepIdx = 2058;
+  s.lastCheckpointTokens = 5000;
+  s.postCheckpointActiveTokens = 0;
+  s.hasPostCheckpointPlannerTurn = false;
+  s.checkpointSteps = [{
+    stepIndex: 2058,
+    rid: 'cp:2058',
+    model: 'gemini-4-carbon-high',
+    inputTokens: 250000,
+    cacheReadTokens: 100000,
+    outputTokens: 3000,
+    createdAtMs: fakeNow - 2000,
+    dateKey: todayKey
+  }];
+
+  const h = harness(s, FakeDate);
+  const api = h.sandbox.__AGContextMeter;
+  api.setPricingMode('standard');
+  h.finishScan(0);
+
+  h.pending[0].resolve({
+    ok: true,
+    json: async () => ({
+      generatorMetadata: [{
+        stepIndices: [2055],
+        chatModel: {
+          responseModel: 'gemini-4-carbon-high',
+          timeToFirstToken: '1.0s',
+          streamingDuration: '4.0s',
+          usage: { responseId: 'pre-cp', inputTokens: 2226, cacheReadTokens: 343669, outputTokens: 510 },
+          chatStartMetadata: {
+            contextWindowMetadata: {
+              maxContextTokens: 1000000,
+              tokenBreakdown: {
+                groups: [
+                  { type: 'TOKEN_TYPE_SYSTEM_PROMPT', numTokens: 18000 },
+                  { type: 'TOKEN_TYPE_TOOLS', numTokens: 17000 },
+                  { type: 'TOKEN_TYPE_CHAT_MESSAGES', numTokens: 311405 }
+                ]
+              }
+            }
+          }
+        }
+      }]
+    })
+  });
+  await h.flush();
+
+  // Invariant 1 & 2: Context window ring & post-/compact estimation remain 100% identical (~40K / 4%)
+  assert.equal(h.elements.get('context-amount').textContent, '~40K (4%)');
+  assert.equal(h.elements.get('amount').textContent, '~40K (4%)');
+  assert.equal(h.elements.get('key-badge').textContent, '已压缩');
+  assert.equal(h.elements.get('key-used').textContent, '约 40K (4.0%)');
+  assert.equal(api.snapshot().effectiveLatest.actual, 40000);
+  assert.equal(api.snapshot().effectiveLatest.compactedSinceLastCall, true);
+
+  // Invariant 3: Streaming speed pill reflects PLANNER_RESPONSE (510 / 5.0s = 102 tok/s), unaffected by checkpoint outputTokens (3000)
+  assert.equal(h.elements.get('speed-amount').textContent, '102 tok/s');
+  assert.equal(h.elements.get('speed-val').textContent, '102 tok/s');
+  assert.equal(h.elements.get('speed-tokens').textContent, '510 tok');
+
+  // Meanwhile, #session-cost-summary DOES include both the planner turn and the cp:2058 compaction turn
+  const expected = core.calculateSessionCost([
+    { absIdx: 0, rawModel: 'gemini-4-carbon-high', input: 2226, cache: 343669, output: 510, dateKey: todayKey },
+    { absIdx: 1, rawModel: 'gemini-4-carbon-high', input: 250000, cache: 100000, output: 3000, dateKey: todayKey }
+  ], { pricingMode: 'standard' });
+  assert.equal(h.elements.get('sess-cost-total').textContent, `≈ $${expected.totalCostUSD.toFixed(2)}`);
+  assert.match(h.elements.get('sess-cost-meta-left').textContent, /^2 轮请求/);
+
+  api.dispose();
+});
+
+test('v3.5.2: live CHECKPOINT reporting via report-live-turns & collectCurrentSessionBaselineTurnKeys (IPC, local fallback, no duplicates, archived-chat guard)', async () => {
+  let fakeNow = Date.parse('2026-12-19T11:00:00Z');
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
+  const todayKey = `${new FakeDate().getFullYear()}-${String(new FakeDate().getMonth() + 1).padStart(2, '0')}-${String(new FakeDate().getDate()).padStart(2, '0')}`;
+  const yesterdayKey = '2026-12-18';
+  const convA = '11111111-1111-1111-1111-111111111111';
+
+  // --- Part A: Main-process IPC authority (API Key + Team live reporting & extraBaselineTurnKeys) ---
+  const hIpc = harness(session(), FakeDate);
+  const apiIpc = hIpc.sandbox.__AGContextMeter;
+  const reportedLiveCalls = [];
+  const anchorCalls = [];
+  const scanQueue = [];
+
+  hIpc.sandbox.window.contextMeterAPI = {
+    scan: id => new Promise(resolve => scanQueue.push({ id, resolve })),
+    getQuotaStatus: async () => ({
+      ok: true,
+      teamLedgerSupported: true,
+      json: JSON.stringify({
+        apiKeyStatus: { active: true, hasSavedKey: true, supported: true, savedKeyLength: 39, savedKeySuffix: 'x9Qa', restartMessage: '' },
+        quotaSummary: null
+      }),
+      runningSlot: { active: true, slotId: '39:x9Qa', savedKeyLength: 39, savedKeySuffix: 'x9Qa', displayMask: '•••x9Qa' },
+      ledgerStore: {
+        lastActiveMode: 'apikey:39:x9Qa',
+        slots: { '39:x9Qa': { ledgerVersion: 3, summaryOnly: true, anchorBalanceUSD: 100, warnThresholdUSD: 15, spentUSD: 0, billedTurnCount: 0, hidden: false } }
+      },
+      vault: { items: [], selectedVaultId: '', encryptionAvailable: true }
+    }),
+    anchorApiKeyLedger: async payload => {
+      anchorCalls.push(payload);
+      return {
+        ok: true,
+        store: {
+          lastActiveMode: 'apikey:39:x9Qa',
+          slots: { '39:x9Qa': { ledgerVersion: 3, summaryOnly: true, anchorBalanceUSD: payload.anchorBalanceUSD, warnThresholdUSD: payload.warnThresholdUSD, spentUSD: 0, billedTurnCount: 0, hidden: false } }
+        }
+      };
+    },
+    reportLiveGeminiTurns: async (convId, rows) => {
+      reportedLiveCalls.push({ convId, rows });
+      return {
+        ok: true,
+        store: {
+          lastActiveMode: 'apikey:39:x9Qa',
+          slots: { '39:x9Qa': { ledgerVersion: 3, summaryOnly: true, anchorBalanceUSD: 100, warnThresholdUSD: 15, spentUSD: 0.6, billedTurnCount: 1, hidden: false } }
+        }
+      };
+    }
+  };
+
+  await apiIpc.syncQuotaStatusForTest(true);
+  await hIpc.flush();
+
+  // Resolve initial scan (from harness) with empty checkpointSteps to establish baseline
+  hIpc.scans[0].resolve({ ok: true, data: { session: { ...session(), checkpointSteps: [] }, scannedAt: fakeNow, latest: null } });
+  await hIpc.flush();
+  assert.equal(reportedLiveCalls.length, 0);
+
+  // Trigger 2nd scan after a /compact completes -> includes a yesterday cp:100 and a brand-new today cp:2058
+  fakeNow += 15000;
+  hIpc.tick();
+  const s2 = session();
+  s2.checkpointSteps = [
+    { stepIndex: 100, rid: 'cp:100', model: 'gemini-4-carbon-high', inputTokens: 50000, cacheReadTokens: 0, outputTokens: 1000, createdAtMs: fakeNow - 86400000, dateKey: yesterdayKey },
+    { stepIndex: 2058, rid: 'cp:2058', model: 'gemini-4-carbon-high', inputTokens: 100000, cacheReadTokens: 0, outputTokens: 10000, createdAtMs: fakeNow - 1000, dateKey: todayKey }
+  ];
+  scanQueue[0].resolve({ ok: true, json: JSON.stringify({ session: s2, scannedAt: fakeNow, latest: null }) });
+  await hIpc.flush();
+
+  assert.equal(reportedLiveCalls.length, 1, 'Newly observed checkpoints must be forwarded immediately via reportLiveGeminiTurns');
+  assert.equal(reportedLiveCalls[0].convId, convA);
+  const cpRow = reportedLiveCalls[0].rows.find(r => r.rid === 'cp:2058');
+  assert.ok(cpRow, 'Live report must include cp:2058');
+  assert.equal(cpRow.rawModel, 'gemini-4-carbon-high');
+  assert.equal(cpRow.input, 100000);
+  assert.equal(cpRow.output, 10000);
+  assert.equal(cpRow.stepTimestampMs, fakeNow - 1000);
+  assert.equal(hIpc.elements.get('quota-amount').textContent, '$99.40', 'Topbar API Key balance must update immediately after live checkpoint report');
+
+  // Trigger 3rd scan returning the exact same checkpoints -> MUST NOT report duplicates!
+  fakeNow += 15000;
+  hIpc.tick();
+  scanQueue[1].resolve({ ok: true, json: JSON.stringify({ session: s2, scannedAt: fakeNow, latest: null }) });
+  await hIpc.flush();
+  assert.equal(reportedLiveCalls.length, 1, 'Repeated scans must never duplicate-report already seen checkpoints');
+
+  // Anchor API Key right after /compact -> extraBaselineTurnKeys must include today cp:2058 and exclude yesterday cp:100
+  apiIpc.saveApiKeyAnchorForTest(99.4, 15);
+  await hIpc.flush();
+  assert.equal(anchorCalls.length, 1);
+  assert.equal(anchorCalls[0].extraBaselineTurnKeys.includes(`${convA}:cp:2058`), true, 'Anchor baseline must include today cp:<stepIndex>');
+  assert.equal(anchorCalls[0].extraBaselineTurnKeys.includes(`${convA}:cp:100`), false, 'Anchor baseline must exclude checkpoints from before today');
+
+  apiIpc.dispose();
+
+  // --- Part B: Local fallback API Key ledger + archived chat initial-scan protection ---
+  const hFb = harness(session(), FakeDate);
+  const apiFb = hFb.sandbox.__AGContextMeter;
+  apiFb.setQuotaStatusForTest({
+    apiKeyStatus: { active: true, hasSavedKey: true, savedKeyLength: 39, savedKeySuffix: 'x9Qa' }
+  });
+  apiFb.saveApiKeyAnchorForTest(100, 15);
+  assert.equal(hFb.elements.get('quota-amount').textContent, '$100.00');
+
+  // Scan #1 establishes baseline (0 checkpoints)
+  hFb.scans[0].resolve({ ok: true, data: { session: { ...session(), checkpointSteps: [] }, scannedAt: fakeNow, latest: null } });
+  await hFb.flush();
+  assert.equal(hFb.elements.get('quota-amount').textContent, '$100.00');
+
+  // Scan #2 delivers new live checkpoint (100K input + 10K output on Carbon standard = $0.60)
+  fakeNow += 15000;
+  hFb.tick();
+  const liveCp = {
+    stepIndex: 2058,
+    rid: 'cp:2058',
+    model: 'gemini-4-carbon-high',
+    inputTokens: 100000,
+    cacheReadTokens: 0,
+    outputTokens: 10000,
+    createdAtMs: fakeNow - 500,
+    dateKey: todayKey
+  };
+  hFb.scans[1].resolve({ ok: true, data: { session: { ...session(), checkpointSteps: [liveCp] }, scannedAt: fakeNow, latest: null } });
+  await hFb.flush();
+  assert.equal(hFb.elements.get('quota-amount').textContent, '$99.40', 'Fallback local ledger must deduct live checkpoint $0.60 immediately');
+
+  // Scan #3 repeats same checkpoint -> stays $99.40
+  fakeNow += 15000;
+  hFb.tick();
+  hFb.scans[2].resolve({ ok: true, data: { session: { ...session(), checkpointSteps: [liveCp] }, scannedAt: fakeNow, latest: null } });
+  await hFb.flush();
+  assert.equal(hFb.elements.get('quota-amount').textContent, '$99.40', 'Fallback local ledger must not double-deduct repeated checkpoint');
+
+  // Opening an archived chat with an old checkpoint (created 1h ago) must NOT falsely deduct from API Key balance, while still displaying session cost
+  hFb.sandbox.location.pathname = '/c/77777777-7777-7777-7777-777777777777';
+  hFb.tick();
+  const oldArchivedCp = {
+    stepIndex: 42,
+    rid: 'cp:42',
+    model: 'gemini-4-carbon-high',
+    inputTokens: 200000,
+    cacheReadTokens: 0,
+    outputTokens: 10000,
+    createdAtMs: fakeNow - 3600000,
+    dateKey: todayKey
+  };
+  hFb.scans[hFb.scans.length - 1].resolve({ ok: true, data: { session: { ...session(), checkpointSteps: [oldArchivedCp] }, scannedAt: fakeNow, latest: null } });
+  await hFb.flush();
+  assert.equal(hFb.elements.get('quota-amount').textContent, '$99.40', 'Initial scan of archived chat with pre-existing checkpoint must not falsely deduct balance');
+  assert.notEqual(hFb.elements.get('sess-cost-total').textContent, '—', 'Archived chat checkpoint must still render in #session-cost-summary');
+  apiFb.dispose();
+
+  // --- Part C: meter-main normalizeLiveTurnRowForMain + extractGeminiTurnsFromLiveRows integration ---
+  const { normalizeLiveTurnRowForMain } = require('./meter-main');
+  const { extractGeminiTurnsFromLiveRows } = require('./meter-collector');
+  const rawCpRow = {
+    rid: 'cp:2058',
+    model: 'gemini-4-carbon-high',
+    inputTokens: 100000,
+    cacheReadTokens: 200000,
+    outputTokens: 5000,
+    createdAtMs: fakeNow
+  };
+  const normalized = normalizeLiveTurnRowForMain(rawCpRow);
+  assert.equal(normalized.rid, 'cp:2058');
+  assert.equal(normalized.rawModel, 'gemini-4-carbon-high');
+  assert.equal(normalized.input, 100000);
+  assert.equal(normalized.cache, 200000);
+  assert.equal(normalized.output, 5000);
+  assert.equal(normalized.stepTimestampMs, fakeNow);
+  const extracted = extractGeminiTurnsFromLiveRows(convA, [normalized], [], todayKey);
+  assert.equal(extracted.length, 1);
+  assert.equal(extracted[0][0], `${convA}:cp:2058`);
+  assert.equal(extracted[0][3], 'gemini-4-carbon');
+  assert.equal(extracted[0][5], fakeNow);
+  assert.ok(extracted[0][2] > 0 && extracted[0][4] > 0);
+
+  // --- Part D: Managed Team mode live CHECKPOINT reporting via reportLiveGeminiTurns ---
+  const hTeam = harness(session(), FakeDate);
+  const apiTeam = hTeam.sandbox.__AGContextMeter;
+  const teamLiveCalls = [];
+  const teamScanQueue = [];
+  const teamQuotaPayload = {
+    apiKeyStatus: { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' },
+    quotaSummary: {
+      groups: [
+        { displayName: 'Gemini Models', description: 'Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator.' }
+      ]
+    },
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    accountDomain: 'sorrelcraft.tech'
+  };
+  let teamSlot = {
+    kind: 'team',
+    ledgerVersion: 3,
+    summaryOnly: true,
+    slotCreatedAt: fakeNow - 86400000,
+    warnRemainingPct: 20,
+    carbonWeight: 1,
+    rawSpentUSD: 120,
+    carbonSpentUSD: 120,
+    neonSpentUSD: 0,
+    otherSpentUSD: 0,
+    weightedSpentUSD: 120,
+    spentUSD: 120,
+    billedTurnCount: 10,
+    hidden: false
+  };
+  hTeam.sandbox.window.contextMeterAPI = {
+    scan: id => new Promise(resolve => teamScanQueue.push({ id, resolve })),
+    getQuotaStatus: async () => ({
+      ok: true,
+      teamLedgerSupported: true,
+      json: JSON.stringify(teamQuotaPayload),
+      runningSlot: { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' },
+      ledgerStore: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': teamSlot } },
+      vault: { items: [], selectedVaultId: '', encryptionAvailable: true }
+    }),
+    configureTeamLedger: async () => ({ ok: true }),
+    reportLiveGeminiTurns: async (convId, rows) => {
+      teamLiveCalls.push({ convId, rows });
+      teamSlot = { ...teamSlot, rawSpentUSD: 126, carbonSpentUSD: 126, weightedSpentUSD: 126, spentUSD: 126, billedTurnCount: 11 };
+      return { ok: true, store: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': teamSlot } } };
+    }
+  };
+  await apiTeam.syncQuotaStatusForTest(true);
+  await hTeam.flush();
+  assert.equal(hTeam.elements.get('quota-amount').textContent, '7d 80%');
+
+  // Establish baseline scan then deliver a new /compact checkpoint
+  hTeam.scans[0].resolve({ ok: true, data: { session: { ...session(), checkpointSteps: [] }, scannedAt: fakeNow, latest: null } });
+  await hTeam.flush();
+  fakeNow += 15000;
+  hTeam.tick();
+  const sTeamCp = session();
+  sTeamCp.checkpointSteps = [{
+    stepIndex: 99,
+    rid: 'cp:99',
+    model: 'gemini-4-carbon-high',
+    inputTokens: 1000000,
+    cacheReadTokens: 0,
+    outputTokens: 100000,
+    createdAtMs: fakeNow - 200,
+    dateKey: todayKey
+  }];
+  teamScanQueue[0].resolve({ ok: true, json: JSON.stringify({ session: sTeamCp, scannedAt: fakeNow, latest: null }) });
+  await hTeam.flush();
+  assert.equal(teamLiveCalls.length, 1, 'Team mode must immediately report newly observed checkpoint via reportLiveGeminiTurns');
+  assert.equal(teamLiveCalls[0].rows[0].rid, 'cp:99');
+  assert.equal(hTeam.elements.get('quota-amount').textContent, '7d 79%', 'Team 7d quota capsule must immediately reflect live checkpoint deduction');
+  apiTeam.dispose();
+});

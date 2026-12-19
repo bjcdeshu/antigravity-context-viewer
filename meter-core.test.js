@@ -3343,3 +3343,633 @@ test('v3.5.0: Gemini Helium pricing, external provider exclusion, Team rolling 7
   }).store;
   assert.equal(bulkStore.slots[tp.slotId].rawSpentUSD, 14.0, 'All 300 pre-cutoff tentative turns must reverse without any 256-entry truncation');
 });
+
+// Helper to construct minimal protobuf wire payloads for step_type=23 metadata & gen_metadata tests
+function encodeProtoVarintForTest(n) {
+  let v = BigInt(n);
+  const out = [];
+  do {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v > 0n) b |= 0x80;
+    out.push(b);
+  } while (v > 0n);
+  return Buffer.from(out);
+}
+function encodeProtoFieldVarint(fieldNum, val) {
+  return Buffer.concat([encodeProtoVarintForTest((fieldNum << 3) | 0), encodeProtoVarintForTest(val)]);
+}
+function encodeProtoFieldBytes(fieldNum, buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), 'utf8');
+  return Buffer.concat([encodeProtoVarintForTest((fieldNum << 3) | 2), encodeProtoVarintForTest(b.length), b]);
+}
+function makeCheckpointMetadataBlobForTest(modelEnumId) {
+  const f9 = encodeProtoFieldVarint(1, modelEnumId);
+  return encodeProtoFieldBytes(9, f9);
+}
+function makeGenMetadataBlobForTest(modelEnum, baseId, displayLabel) {
+  const mapEntry = Buffer.concat([
+    encodeProtoFieldBytes(1, 'model_enum'),
+    encodeProtoFieldBytes(2, modelEnum)
+  ]);
+  const f1 = Buffer.concat([
+    encodeProtoFieldBytes(19, baseId),
+    encodeProtoFieldBytes(20, mapEntry),
+    encodeProtoFieldBytes(21, displayLabel)
+  ]);
+  return encodeProtoFieldBytes(1, f1);
+}
+
+test('v3.6.0: CHECKPOINT step parsing, protobuf step_type=23 enum decoding, node:sqlite lookup, neighbor fallback, and active session checkpointSteps', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const {
+    parsePlannerStepLine,
+    parseCheckpointStepLine,
+    decodeCheckpointMetadataBlob,
+    decodeGenMetadataPlaceholderMapping,
+    resolveCheckpointModelFromEnumId,
+    attributeConversationCheckpoints,
+    buildActiveSessionCheckpointSteps,
+    __test
+  } = require('./meter-collector');
+
+  // 1) parseCheckpointStepLine parses valid CHECKPOINT lines, skips 0-token legacy rows, and ignores tool outputs
+  const validCp = JSON.stringify({
+    step_index: 823,
+    source: 'MODEL',
+    type: 'CHECKPOINT',
+    status: 'DONE',
+    created_at: '2026-12-19T02:11:17Z',
+    input_tokens: 107337,
+    cache_read_tokens: 0,
+    output_tokens: 5523
+  });
+  const parsedCp = parseCheckpointStepLine(validCp);
+  assert.deepEqual(parsedCp, {
+    stepIndex: 823,
+    createdAt: '2026-12-19T02:11:17Z',
+    input: 107337,
+    output: 5523,
+    cache: 0,
+    total: 112860
+  });
+  // parsePlannerStepLine stays strictly PLANNER_RESPONSE
+  assert.equal(parsePlannerStepLine(validCp), null);
+
+  // step_index: 0 is preserved as 0 (not null)
+  const zeroIdxCp = parseCheckpointStepLine(JSON.stringify({
+    step_index: 0,
+    type: 'CHECKPOINT',
+    created_at: '2026-12-19T02:11:17Z',
+    input_tokens: 1000,
+    cache_read_tokens: 0,
+    output_tokens: 200
+  }));
+  assert.equal(zeroIdxCp.stepIndex, 0);
+
+  // 0-token legacy CHECKPOINT row is skipped
+  const zeroTokenCp = JSON.stringify({
+    step_index: 10,
+    type: 'CHECKPOINT',
+    created_at: '2026-11-01T00:00:00Z',
+    input_tokens: 0,
+    cache_read_tokens: 0,
+    output_tokens: 0
+  });
+  assert.equal(parseCheckpointStepLine(zeroTokenCp), null);
+
+  // Tool output mentioning CHECKPOINT & input_tokens is rejected
+  const toolTrap = JSON.stringify({
+    type: 'CORTEX_STEP_TYPE_VIEW_FILE',
+    viewFile: { content: '{"type":"CHECKPOINT","input_tokens":999999,"output_tokens":1000}' }
+  });
+  assert.equal(parseCheckpointStepLine(toolTrap), null);
+
+  // 2) Protobuf f9.f1 checkpoint metadata decoding + gen_metadata placeholder decoding
+  const blobCarbon = makeCheckpointMetadataBlobForTest(1427);
+  assert.deepEqual(decodeCheckpointMetadataBlob(blobCarbon), { modelEnumId: 1427 });
+  assert.equal(resolveCheckpointModelFromEnumId(1427, null, []), 'gemini-4-carbon-high');
+  assert.equal(resolveCheckpointModelFromEnumId(1535, null, []), 'gemini-4-neon-xhigh');
+  assert.equal(resolveCheckpointModelFromEnumId(1525, null, []), 'gemini-4-hydrogen-high');
+  assert.equal(resolveCheckpointModelFromEnumId(1556, null, []), 'gemini-helium-high');
+  assert.equal(resolveCheckpointModelFromEnumId(1417, null, []), 'gemini-4-argon-high');
+  assert.equal(resolveCheckpointModelFromEnumId(1318, null, []), 'gemini-3.8-flash-high');
+  assert.equal(resolveCheckpointModelFromEnumId(1322, null, []), 'gemini-3.1-pro');
+  assert.equal(resolveCheckpointModelFromEnumId(1047, null, []), 'gemini-2.5-pro');
+  assert.equal(resolveCheckpointModelFromEnumId(1402, null, []), 'claude-opus-5-5-high');
+  assert.equal(resolveCheckpointModelFromEnumId(1405, null, []), 'claude-sonnet-5-5-high');
+
+  const gmBlob = makeGenMetadataBlobForTest('MODEL_PLACEHOLDER_M999', 'devin/claude-opus-5-5', 'Devin · Claude Opus 5.5');
+  assert.deepEqual(decodeGenMetadataPlaceholderMapping(gmBlob), {
+    modelEnum: 'MODEL_PLACEHOLDER_M999',
+    baseId: 'devin/claude-opus-5-5',
+    displayLabel: 'Devin · Claude Opus 5.5'
+  });
+
+  // 3) node:sqlite read-only DB lookup (when available) + neighbor PLANNER_RESPONSE fallback (following preferred over preceding)
+  let nodeSqlite = null;
+  try { nodeSqlite = require('node:sqlite'); } catch {}
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cp-attr-test-'));
+  try {
+    const agDir = path.join(tmpHome, '.gemini', 'antigravity');
+    const convDir = path.join(agDir, 'conversations');
+    const convId = '11111111-1111-4111-8111-111111111111';
+    const logDir = path.join(agDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.mkdirSync(logDir, { recursive: true });
+
+    // Transcript with preceding Carbon, checkpoint @ 20, following Neon, and trailing checkpoint @ 40 (no following)
+    const transcriptLines = [
+      JSON.stringify({ step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-19T02:00:00Z', input_tokens: 10000, cache_read_tokens: 50000, output_tokens: 1000 }),
+      JSON.stringify({ step_index: 20, type: 'CHECKPOINT', created_at: '2026-12-19T02:05:00Z', input_tokens: 80000, cache_read_tokens: 0, output_tokens: 4000 }),
+      JSON.stringify({ step_index: 30, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: '2026-12-19T02:10:00Z', input_tokens: 12000, cache_read_tokens: 40000, output_tokens: 1500 }),
+      JSON.stringify({ step_index: 40, type: 'CHECKPOINT', created_at: '2026-12-19T02:15:00Z', input_tokens: 90000, cache_read_tokens: 0, output_tokens: 3000 })
+    ];
+    fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), transcriptLines.join('\n') + '\n', 'utf8');
+
+    const cpInputs = [
+      { stepIndex: 20, inputTokens: 80000, cacheReadTokens: 0, outputTokens: 4000, createdAtMs: Date.parse('2026-12-19T02:05:00Z'), dateKey: '2026-12-19' },
+      { stepIndex: 40, inputTokens: 90000, cacheReadTokens: 0, outputTokens: 3000, createdAtMs: Date.parse('2026-12-19T02:15:00Z'), dateKey: '2026-12-19' }
+    ];
+
+    // Without .db -> neighbor fallback prefers immediately FOLLOWING PLANNER_RESPONSE (step 30 Neon for cp@20), else PRECEDING (step 30 Neon for cp@40)
+    const fallbackRes = attributeConversationCheckpoints(agDir, convId, cpInputs, {});
+    assert.equal(fallbackRes.length, 2);
+    assert.equal(fallbackRes[0].rid, 'cp:20');
+    assert.equal(fallbackRes[0].model, 'gemini-4-neon-xhigh', 'Should prefer immediately following PLANNER_RESPONSE when .db is absent');
+    assert.equal(fallbackRes[1].rid, 'cp:40');
+    assert.equal(fallbackRes[1].model, 'gemini-4-neon-xhigh', 'Should fall back to immediately preceding PLANNER_RESPONSE when no following exists');
+
+    if (nodeSqlite && typeof nodeSqlite.DatabaseSync === 'function') {
+      const dbPath = path.join(convDir, `${convId}.db`);
+      const db = new nodeSqlite.DatabaseSync(dbPath);
+      try {
+        db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);');
+        db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);');
+        db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(20, 23, makeCheckpointMetadataBlobForTest(1427));
+        db.prepare('INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)').run(40, 23, makeCheckpointMetadataBlobForTest(1999));
+        db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(0, gmBlob, gmBlob.length);
+      } finally {
+        db.close();
+      }
+
+      // With .db -> exact protobuf enum overrides neighbor fallback (cp@20 -> Carbon, cp@40 -> dynamic Devin external model)
+      const dbRes = attributeConversationCheckpoints(agDir, convId, cpInputs, {});
+      assert.equal(dbRes[0].model, 'gemini-4-carbon-high');
+      assert.equal(dbRes[0].modelKey, 'gemini-4-carbon');
+      assert.equal(dbRes[1].model, 'Devin · Claude Opus 5.5');
+      assert.equal(dbRes[1].modelKey, 'Devin · Claude Opus 5.5');
+
+      // Active session buildActiveSessionCheckpointSteps returns exact contract shape
+      const sessionCps = buildActiveSessionCheckpointSteps([
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { userResponse: 'compact please' } },
+        {
+          type: 'CORTEX_STEP_TYPE_CHECKPOINT',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          metadata: {
+            sourceTrajectoryStepInfo: { stepIndex: 20 },
+            createdAt: '2026-12-19T02:05:00Z',
+            modelUsage: { inputTokens: '80000', cacheReadTokens: '0', outputTokens: '4000' }
+          },
+          checkpoint: { sessionSummary: 'summary' }
+        },
+        {
+          type: 'CORTEX_STEP_TYPE_CHECKPOINT',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          metadata: {
+            sourceTrajectoryStepInfo: { stepIndex: 21 },
+            createdAt: '2026-12-19T02:06:00Z',
+            modelUsage: { inputTokens: '0', cacheReadTokens: '0', outputTokens: '0' }
+          },
+          checkpoint: { sessionSummary: 'legacy zero token' }
+        }
+      ], convId, { homeDir: tmpHome });
+      assert.equal(sessionCps.length, 1);
+      assert.deepEqual(sessionCps[0], {
+        stepIndex: 20,
+        rid: 'cp:20',
+        model: 'gemini-4-carbon-high',
+        inputTokens: 80000,
+        cacheReadTokens: 0,
+        outputTokens: 4000,
+        createdAtMs: Date.parse('2026-12-19T02:05:00Z'),
+        dateKey: '2026-12-19'
+      });
+
+      // Forced disable of node:sqlite degrades gracefully to neighbor fallback without throwing
+      __test.setDisableNodeSqlite(true);
+      try {
+        const degraded = attributeConversationCheckpoints(agDir, convId, cpInputs, {});
+        assert.equal(degraded[0].model, 'gemini-4-neon-xhigh');
+      } finally {
+        __test.setDisableNodeSqlite(false);
+      }
+    }
+  } finally {
+    __test.resetState();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v3.6.0: scannedDaily + attrCache cpRev backfill reconciles without scaleInp distortion and avoids cross-conversation cp:stepIndex collision', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const {
+    collectTokenHistoryAsync,
+    INDEX_PARSER_VERSION,
+    CHECKPOINT_ATTR_REV,
+    __test
+  } = require('./meter-collector');
+
+  assert.ok(INDEX_PARSER_VERSION >= 2, 'INDEX_PARSER_VERSION must be bumped to trigger clean one-time full rescan');
+  assert.equal(CHECKPOINT_ATTR_REV, 1);
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cp-backfill-test-'));
+  try {
+    const agDir = path.join(tmpHome, '.gemini', 'antigravity');
+    const convA = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const convB = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const logA = path.join(agDir, 'brain', convA, '.system_generated', 'logs');
+    const logB = path.join(agDir, 'brain', convB, '.system_generated', 'logs');
+    fs.mkdirSync(logA, { recursive: true });
+    fs.mkdirSync(logB, { recursive: true });
+
+    // Both conversations have a CHECKPOINT at the exact same step_index=50 on 2026-12-19!
+    const fileA = path.join(logA, 'transcript.jsonl');
+    const fileB = path.join(logB, 'transcript.jsonl');
+    fs.writeFileSync(fileA, [
+      JSON.stringify({ step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-19T02:00:00Z', input_tokens: 10000, cache_read_tokens: 40000, output_tokens: 2000 }),
+      JSON.stringify({ step_index: 50, type: 'CHECKPOINT', created_at: '2026-12-19T02:10:00Z', input_tokens: 100000, cache_read_tokens: 0, output_tokens: 5000 })
+    ].join('\n') + '\n', 'utf8');
+    fs.writeFileSync(fileB, [
+      JSON.stringify({ step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: '2026-12-19T03:00:00Z', input_tokens: 20000, cache_read_tokens: 30000, output_tokens: 1000 }),
+      JSON.stringify({ step_index: 50, type: 'CHECKPOINT', created_at: '2026-12-19T03:10:00Z', input_tokens: 80000, cache_read_tokens: 20000, output_tokens: 4000 })
+    ].join('\n') + '\n', 'utf8');
+
+    const stA = fs.statSync(fileA);
+    const stB = fs.statSync(fileB);
+
+    // Pre-seed an unchanged v3 attrCache WITHOUT cpRev and WITHOUT checkpoint items
+    const attrPath = path.join(agDir, 'model_attribution_cache_v3.json');
+    fs.writeFileSync(attrPath, JSON.stringify({
+      schemaVersion: 3,
+      userTier: null,
+      cascadeModelConfigs: [],
+      trajectoryMeta: { titles: {}, parentMap: {}, sideQuestions: {} },
+      conversations: {
+        [convA]: {
+          tSize: stA.size,
+          tMtime: Math.round(stA.mtimeMs),
+          items: [['resp-a1', 'gemini-4-carbon', '2026-12-19', 10000, 40000, 2000, Date.parse('2026-12-19T02:00:00Z')]]
+        },
+        [convB]: {
+          tSize: stB.size,
+          tMtime: Math.round(stB.mtimeMs),
+          items: [['resp-b1', 'gemini-4-neon', '2026-12-19', 20000, 30000, 1000, Date.parse('2026-12-19T03:00:00Z')]]
+        }
+      }
+    }), 'utf8');
+
+    __test.resetState();
+    const out = await collectTokenHistoryAsync({ homeDir: tmpHome, force: true, useWorker: false });
+    const day = out.dailyMap['2026-12-19'];
+    assert.ok(day, '2026-12-19 daily bucket must exist');
+    // scannedDaily totals = planner + both checkpoints:
+    // input = 10000 + 100000 + 20000 + 80000 = 210000
+    // cache = 40000 + 0 + 30000 + 20000 = 90000
+    // output = 2000 + 5000 + 1000 + 4000 = 12000
+    assert.equal(day.input, 210000);
+    assert.equal(day.cache, 90000);
+    assert.equal(day.output, 12000);
+    assert.equal(day.total, 312000);
+    assert.equal(day.steps, 4);
+
+    // Exact model reconciliation with zero scaleInp distortion and zero cp:50 collision between convA & convB!
+    assert.ok(day.models['gemini-4-carbon'], 'Carbon model bucket must be present');
+    assert.ok(day.models['gemini-4-neon'], 'Neon model bucket must be present');
+    assert.equal(day.models['gemini-4-carbon'].input, 110000);
+    assert.equal(day.models['gemini-4-carbon'].cache, 40000);
+    assert.equal(day.models['gemini-4-carbon'].output, 7000);
+    assert.equal(day.models['gemini-4-carbon'].steps, 2);
+    assert.equal(day.models['gemini-4-neon'].input, 100000);
+    assert.equal(day.models['gemini-4-neon'].cache, 50000);
+    assert.equal(day.models['gemini-4-neon'].output, 5000);
+    assert.equal(day.models['gemini-4-neon'].steps, 2);
+
+    // Verify disk attrCache was updated with cpRev: 1, cp:50, and exact tsMs
+    const updatedAttr = JSON.parse(fs.readFileSync(attrPath, 'utf8'));
+    assert.equal(updatedAttr.conversations[convA].cpRev, 1);
+    assert.equal(updatedAttr.conversations[convB].cpRev, 1);
+    const cpItemA = updatedAttr.conversations[convA].items.find(it => it[0] === 'cp:50');
+    const cpItemB = updatedAttr.conversations[convB].items.find(it => it[0] === 'cp:50');
+    assert.ok(cpItemA, 'convA must have backfilled cp:50 item');
+    assert.ok(cpItemB, 'convB must have backfilled cp:50 item');
+    assert.equal(cpItemA[6], Date.parse('2026-12-19T02:10:00Z'));
+    assert.equal(cpItemB[6], Date.parse('2026-12-19T03:10:00Z'));
+  } finally {
+    __test.resetState();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v3.6.0: cp:<stepIndex> ledger handling — canonicalizeTurnRid, external devin exclusion, Team ledger, and API-Key pre-anchor non-deduction guard', () => {
+  const {
+    anchorApiKeyLedgerSlot,
+    reconcileApiKeyLedgerStore,
+    resolveManagedTeamProfile
+  } = require('./meter-core');
+  const {
+    canonicalizeTurnRid,
+    extractRecentGeminiTurnsFromAttrCache,
+    extractGeminiTurnsFromLiveRows
+  } = require('./meter-collector');
+
+  // 1) canonicalizeTurnRid keeps cp:<stepIndex> intact and distinct from idx:*
+  assert.equal(canonicalizeTurnRid('cp:823', 'conv-1', 0, '2026-12-19'), 'cp:823');
+  assert.notEqual(canonicalizeTurnRid('cp:0', 'conv-1', 0, '2026-12-19'), canonicalizeTurnRid('', 'conv-1', 0, '2026-12-19'));
+
+  // 2) External devin/... checkpoints are excluded from both attrCache & liveRows Gemini turns
+  const attrTurns = extractRecentGeminiTurnsFromAttrCache({
+    cascadeModelConfigs: [],
+    conversations: {
+      'conv-1': {
+        items: [
+          ['cp:100', 'gemini-4-carbon', '2026-12-19', 100000, 0, 5000, 1797610000000],
+          ['cp:200', 'devin/claude-opus-5-5', '2026-12-19', 100000, 0, 5000, 1797615000000],
+          ['cp:300', 'Devin · Gemini 4 Carbon', '2026-12-19', 100000, 0, 5000, 1797620000000]
+        ]
+      }
+    }
+  }, 7, '2026-12-19');
+  assert.equal(attrTurns.turns.length, 1);
+  assert.equal(attrTurns.turns[0][0], 'conv-1:cp:100');
+  assert.equal(attrTurns.turns[0][5], 1797610000000);
+
+  const liveTurns = extractGeminiTurnsFromLiveRows('conv-1', [
+    { rid: 'cp:400', rawModel: 'gemini-4-neon-xhigh', input: 100000, cache: 0, output: 5000, dateKey: '2026-12-19', stepTimestampMs: 1797650000000 },
+    { rid: 'cp:401', rawModel: 'devin/gemini-4-carbon', input: 100000, cache: 0, output: 5000, dateKey: '2026-12-19', stepTimestampMs: 1797650500000 }
+  ], [], '2026-12-19');
+  assert.equal(liveTurns.length, 1);
+  assert.equal(liveTurns[0][0], 'conv-1:cp:400');
+  assert.equal(liveTurns[0][5], 1797650000000);
+
+  // 3) CRITICAL: API-Key pre-anchor guard prevents backfilled historical cp:* turns on the anchor date from falsely deducting balance
+  const akStatus = { active: true, savedKeyLength: 39, savedKeySuffix: 'abcd' };
+  const anchorAtMs = Date.parse('2026-12-19T12:00:00Z');
+  const preAnchorTs = Date.parse('2026-12-19T08:30:00Z');
+  const exactAnchorTs = anchorAtMs;
+  const postAnchorTs = Date.parse('2026-12-19T12:15:00Z');
+
+  let { store } = anchorApiKeyLedgerSlot(null, {
+    slotId: '39:abcd',
+    anchorBalanceUSD: 100,
+    warnThresholdUSD: 15,
+    turns: [['conv-1:resp-existing', '2026-12-19', 2.0, 'gemini-4-carbon', 2.0, preAnchorTs]],
+    turnsReady: true,
+    isActiveSlot: true,
+    todayKey: '2026-12-19',
+    nowMs: anchorAtMs
+  });
+
+  // Newly backfilled historical checkpoints on anchor date (turnTs <= anchorAt) MUST enter baselineTurnKeys and NOT deduct spentUSD,
+  // while a post-anchor checkpoint (turnTs > anchorAt) and a legacy turnTs === 0 turn still bill normally.
+  const recRes = reconcileApiKeyLedgerStore(store, {
+    apiKeyStatus: akStatus,
+    todayKey: '2026-12-19',
+    nowMs: postAnchorTs + 1000,
+    turnsReady: true,
+    snapshotComplete: true,
+    turns: [
+      ['conv-1:resp-existing', '2026-12-19', 2.0, 'gemini-4-carbon', 2.0, preAnchorTs],
+      ['conv-1:cp:115', '2026-12-19', 1.931, 'gemini-4-carbon', 1.931, preAnchorTs],
+      ['conv-1:cp:116', '2026-12-19', 0.5, 'gemini-4-carbon', 0.5, exactAnchorTs],
+      ['conv-1:cp:500', '2026-12-19', 0.4049, 'gemini-4-neon', 0.4049, postAnchorTs],
+      ['conv-1:legacy-no-ts', '2026-12-19', 0.25]
+    ]
+  });
+  store = recRes.store;
+  const slot = store.slots['39:abcd'];
+  assert.equal(Object.prototype.hasOwnProperty.call(slot.baselineTurnKeys, 'conv-1:cp:115'), true, 'Pre-anchor backfilled cp:* must be recorded in baselineTurnKeys');
+  assert.equal(Object.prototype.hasOwnProperty.call(slot.baselineTurnKeys, 'conv-1:cp:116'), true, 'Exact-anchor-ts backfilled cp:* must be recorded in baselineTurnKeys');
+  assert.equal(Object.prototype.hasOwnProperty.call(slot.billedTurns, 'conv-1:cp:115'), false, 'Pre-anchor cp:* must NEVER be billed');
+  assert.equal(Object.prototype.hasOwnProperty.call(slot.billedTurns, 'conv-1:cp:116'), false, 'Exact-anchor-ts cp:* must NEVER be billed');
+  assert.equal(Object.prototype.hasOwnProperty.call(slot.billedTurns, 'conv-1:cp:500'), true, 'Post-anchor cp:* must be billed');
+  assert.equal(Object.prototype.hasOwnProperty.call(slot.billedTurns, 'conv-1:legacy-no-ts'), true, 'turnTs === 0 legacy turn compatibility must be preserved');
+  assert.ok(Math.abs(slot.spentUSD - 0.6549) < 1e-6, `Expected spentUSD=0.6549, got ${slot.spentUSD}`);
+
+  // 4) Team ledger also isolates pre-cutoff cp:* turns and bills post-cutoff cp:* turns cleanly
+  const tp = resolveManagedTeamProfile({
+    apiKeyStatus: { active: false },
+    quotaSummary: { groups: [{ displayName: 'Gemini Models', description: 'Managed by your administrator', buckets: [] }] },
+    userTier: { id: 'ws-gemini-teams-premium', name: 'Gemini Team Premium' },
+    accountDomain: 'acme.io'
+  });
+  let teamStore = reconcileApiKeyLedgerStore(null, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-19',
+    nowMs: anchorAtMs
+  }).store;
+  teamStore = reconcileApiKeyLedgerStore(teamStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tp,
+    turns: [
+      ['conv-1:cp:115', '2026-12-19', 1.931, 'gemini-4-carbon', 1.931, preAnchorTs],
+      ['conv-1:cp:500', '2026-12-19', 0.4049, 'gemini-4-neon', 0.4049, postAnchorTs]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-19',
+    nowMs: postAnchorTs + 1000
+  }).store;
+  assert.ok(Math.abs(teamStore.slots[tp.slotId].rawSpentUSD - 0.4049) < 1e-6);
+  assert.equal(Object.prototype.hasOwnProperty.call(teamStore.slots[tp.slotId].baselineTurnKeys, 'conv-1:cp:115'), true);
+
+  // 5) P1-A regression: legacy persisted v3 ledger where anchorAt < T1 < windowStartAt preserves already-billed live turn at T1
+  const t0 = Date.parse('2026-12-19T10:00:00Z');
+  const t1 = Date.parse('2026-12-19T10:30:00Z');
+  const t2 = Date.parse('2026-12-19T11:00:00Z');
+  const legacyV3Persisted = {
+    lastActiveMode: 'apikey:39:abcd',
+    slots: {
+      '39:abcd': {
+        ledgerVersion: 3,
+        anchorBalanceUSD: 100,
+        warnThresholdUSD: 15,
+        carriedSpentUSD: 0,
+        settledSpentUSD: 0,
+        windowStartDate: '2026-12-19',
+        windowStartAt: t2,
+        anchorDate: '2026-12-19',
+        anchorAt: t0,
+        pendingBaseline: false,
+        baselineTurnKeys: {},
+        billedTurns: {
+          'conv-leg:live-1': [3.5, '2026-12-19'],
+          'conv-leg:wrong-pre': [2.0, '2026-12-19']
+        },
+        spentUSD: 5.5,
+        billedTurnCount: 2
+      }
+    }
+  };
+  const legRes = reconcileApiKeyLedgerStore(legacyV3Persisted, {
+    apiKeyStatus: akStatus,
+    todayKey: '2026-12-19',
+    nowMs: t2 + 5000,
+    turnsReady: true,
+    snapshotComplete: true,
+    turns: [
+      ['conv-leg:live-1', '2026-12-19', 3.5, 'gemini-4-carbon', 3.5, t1],
+      ['conv-leg:wrong-pre', '2026-12-19', 2.0, 'gemini-4-carbon', 2.0, t0 - 1000],
+      ['conv-leg:cp:80', '2026-12-19', 1.25, 'gemini-4-carbon', 1.25, t1]
+    ]
+  }).store;
+  const legSlot = legRes.slots['39:abcd'];
+  assert.equal(Object.prototype.hasOwnProperty.call(legSlot.billedTurns, 'conv-leg:live-1'), true, 'Already-billed post-anchorAt turn (anchorAt < T1 < windowStartAt) must NOT be deleted');
+  assert.equal(Object.prototype.hasOwnProperty.call(legSlot.baselineTurnKeys, 'conv-leg:live-1'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(legSlot.billedTurns, 'conv-leg:wrong-pre'), false, 'Already-billed turn with turnTs <= anchorAt must be evicted');
+  assert.equal(Object.prototype.hasOwnProperty.call(legSlot.baselineTurnKeys, 'conv-leg:wrong-pre'), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(legSlot.billedTurns, 'conv-leg:cp:80'), false, 'Unbilled turn with turnTs <= windowStartAt must land in baselineTurnKeys');
+  assert.equal(Object.prototype.hasOwnProperty.call(legSlot.baselineTurnKeys, 'conv-leg:cp:80'), true);
+  assert.ok(Math.abs(legSlot.spentUSD - 3.5) < 1e-6);
+
+  // 6) P1-B regression: pendingBaseline completing at T2 bills unseen post-anchor turns (turnTs > anchorAt) instead of swallowing them into baseline
+  const pendStore = {
+    lastActiveMode: 'apikey:39:abcd',
+    slots: {
+      '39:abcd': {
+        ledgerVersion: 3,
+        anchorBalanceUSD: 100,
+        warnThresholdUSD: 15,
+        carriedSpentUSD: 0,
+        settledSpentUSD: 0,
+        windowStartDate: '2026-12-19',
+        anchorDate: '2026-12-19',
+        anchorAt: t0,
+        pendingBaseline: true,
+        baselineTurnKeys: {},
+        billedTurns: {},
+        spentUSD: 0,
+        billedTurnCount: 0
+      }
+    }
+  };
+  const pendDone = reconcileApiKeyLedgerStore(pendStore, {
+    apiKeyStatus: akStatus,
+    todayKey: '2026-12-19',
+    nowMs: t2,
+    turnsReady: true,
+    snapshotComplete: true,
+    turns: [
+      ['conv-sub:pre-1', '2026-12-19', 4.0, 'gemini-4-carbon', 4.0, t0 - 5000],
+      ['conv-sub:cp:90', '2026-12-19', 1.75, 'gemini-4-neon', 1.75, t1]
+    ]
+  }).store;
+  const pendSlot = pendDone.slots['39:abcd'];
+  assert.equal(pendSlot.pendingBaseline, false);
+  assert.equal(pendSlot.windowStartAt, t0, 'windowStartAt must fall back to anchorAt when missing on pendingBaseline v3 slot');
+  assert.equal(Object.prototype.hasOwnProperty.call(pendSlot.baselineTurnKeys, 'conv-sub:pre-1'), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(pendSlot.baselineTurnKeys, 'conv-sub:cp:90'), false, 'Post-anchor turn unseen via liveTurns must NOT be swallowed into baseline');
+  assert.equal(Object.prototype.hasOwnProperty.call(pendSlot.billedTurns, 'conv-sub:cp:90'), true, 'Post-anchor turn must be billed on baseline completion');
+  assert.ok(Math.abs(pendSlot.spentUSD - 1.75) < 1e-6);
+});
+
+test('v3.6.0 regression: transient empty GetCascadeTrajectoryGeneratorMetadata never overwrites cached PLANNER_RESPONSE items with checkpoint-only tuples', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const http = require('http');
+  const { collectTokenHistoryJsonAsync, __test } = require('./meter-collector');
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cp-empty-rpc-test-'));
+  const convMixed = 'cccccccc-3333-4333-8333-333333333333';
+  const convCpOnly = 'dddddddd-4444-4444-8444-444444444444';
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/') {
+        res.setHeader('Content-Type', 'text/html');
+        res.end('<script>window.__APP_CONFIG__ = {"csrfToken":"tok-empty-test"};</script>');
+        return;
+      }
+      if (req.url.includes('GetUserStatus')) {
+        res.end(JSON.stringify({ userStatus: { userTier: { id: 'pro', name: 'Pro' }, cascadeModelConfigData: { clientModelConfigs: [] } } }));
+        return;
+      }
+      if (req.url.includes('GetAllCascadeTrajectories')) {
+        res.end(JSON.stringify({ trajectorySummaries: {} }));
+        return;
+      }
+      if (req.url.includes('GetCascadeTrajectoryGeneratorMetadata')) {
+        res.end(JSON.stringify({ generatorMetadata: [] }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const agDir = path.join(tmpHome, '.gemini', 'antigravity');
+    const logMixed = path.join(agDir, 'brain', convMixed, '.system_generated', 'logs');
+    const logCpOnly = path.join(agDir, 'brain', convCpOnly, '.system_generated', 'logs');
+    fs.mkdirSync(logMixed, { recursive: true });
+    fs.mkdirSync(logCpOnly, { recursive: true });
+
+    const fileMixed = path.join(logMixed, 'transcript.jsonl');
+    fs.writeFileSync(fileMixed, [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-19T05:00:00Z', input_tokens: 10000, cache_read_tokens: 20000, output_tokens: 1000 }),
+      JSON.stringify({ step_index: 2, type: 'CHECKPOINT', created_at: '2026-12-19T05:05:00Z', input_tokens: 50000, cache_read_tokens: 0, output_tokens: 2000 })
+    ].join('\n') + '\n', 'utf8');
+
+    const fileCpOnly = path.join(logCpOnly, 'transcript.jsonl');
+    fs.writeFileSync(fileCpOnly, [
+      JSON.stringify({ step_index: 1, type: 'CHECKPOINT', created_at: '2026-12-19T05:10:00Z', input_tokens: 30000, cache_read_tokens: 0, output_tokens: 1000 })
+    ].join('\n') + '\n', 'utf8');
+
+    // Pre-seed cached PLANNER_RESPONSE item on convMixed with stale tSize so live RPC refresh runs
+    const attrPath = path.join(agDir, 'model_attribution_cache_v3.json');
+    fs.writeFileSync(attrPath, JSON.stringify({
+      schemaVersion: 3,
+      userTier: null,
+      cascadeModelConfigs: [],
+      trajectoryMeta: { titles: {}, parentMap: {}, sideQuestions: {} },
+      conversations: {
+        [convMixed]: {
+          tSize: 1,
+          tMtime: 1,
+          items: [['resp-mixed-1', 'gemini-4-carbon', '2026-12-19', 10000, 20000, 1000, Date.parse('2026-12-19T05:00:00Z')]]
+        }
+      }
+    }), 'utf8');
+
+    __test.resetState();
+    const out = await collectTokenHistoryJsonAsync({ homeDir: tmpHome, origin, csrfToken: 'tok-empty-test', force: true, useWorker: false });
+    assert.equal(out.attrIncomplete, true, 'Transient empty RPC for mixed conversation must mark attrIncomplete');
+    assert.ok(Array.isArray(out.deferredConvIds) && out.deferredConvIds.includes(convMixed), 'Mixed conversation must be deferred');
+
+    const persisted = JSON.parse(fs.readFileSync(attrPath, 'utf8'));
+    assert.equal(persisted.conversations[convMixed].tSize, 1, 'Deferred mixed conversation must NOT have stale tSize overwritten');
+    assert.equal(persisted.conversations[convMixed].items[0][0], 'resp-mixed-1', 'Cached PLANNER_RESPONSE item must be preserved');
+    assert.ok(persisted.conversations[convCpOnly], 'Genuine checkpoint-only conversation should still be persisted');
+    assert.equal(persisted.conversations[convCpOnly].cpRev, 1);
+    assert.equal(persisted.conversations[convCpOnly].items.length, 1);
+    assert.equal(persisted.conversations[convCpOnly].items[0][0], 'cp:1');
+  } finally {
+    __test.resetState();
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
