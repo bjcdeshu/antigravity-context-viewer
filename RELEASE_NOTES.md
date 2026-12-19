@@ -1,3 +1,14 @@
+# Release Notes — v3.5.1
+
+## Antigravity Context & Token Viewer v3.5.1
+
+### Highlights
+1. **统一 Team 配额胶囊、7 天重置倒计时与面板进度条样式**
+   - 顶栏胶囊去除冗余 `~` 前缀，统一对齐为与个人订阅一致的 `7d 92%`（低水位 `<=20%` 时自动追加 `· XdYh` 紧凑倒计时，窄宽退化为 `92%`）。
+   - 基于团队槽位周期起点自动推算 7 天周期重置倒计时（如 `7 天周配额 · 6d 8h 后重置`），并在 `#panel-quota` 顶部与悬停气泡复用与个人订阅一致的 `Gemini Models` 进度条卡片层级。
+
+---
+
 # Release Notes — v3.5.0
 
 ## Antigravity Context & Token Viewer v3.5.0

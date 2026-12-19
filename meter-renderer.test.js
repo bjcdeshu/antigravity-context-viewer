@@ -2334,6 +2334,7 @@ test('v3.5.0: Managed Team quota capsule (7d ~pct% / 7d $spent), Carbon 1x/3x to
     kind: 'team',
     ledgerVersion: 3,
     summaryOnly: true,
+    slotCreatedAt: Date.now() - 86400 * 1000,
     warnRemainingPct: 20,
     carbonWeight: 1,
     rawSpentUSD: 132,
@@ -2423,24 +2424,30 @@ test('v3.5.0: Managed Team quota capsule (7d ~pct% / 7d $spent), Carbon 1x/3x to
   await api.syncQuotaStatusForTest(true);
   await h.flush();
 
-  // 1) Default 1x Carbon ($132 / $600 -> 78% remaining -> 7d ~78%)
+  // 1) Default 1x Carbon ($132 / $600 -> 78% remaining -> '7d 78%', unified with subscription style + 7d reset countdown)
   const badgeQuota = h.elements.get('badge-quota');
   assert.equal(badgeQuota.hidden, false, 'Team account must keep 3rd topbar capsule visible');
   assert.equal(badgeQuota.getAttribute('data-mode'), 'team');
   assert.equal(badgeQuota.getAttribute('data-ring'), 'on');
-  assert.equal(h.elements.get('quota-amount').textContent, '7d ~78%');
+  assert.equal(h.elements.get('quota-amount').textContent, '7d 78%');
+  assert.equal(h.elements.get('panel-quota-title').textContent, '订阅配额水位');
   assert.equal(h.elements.get('panel-quota-pill').textContent, 'sorrelcraft.tech');
   assert.equal(h.elements.get('quota-view-team').hidden, false);
   assert.equal(h.elements.get('quota-view-sub').hidden, true);
-  assert.equal(h.elements.get('tm-stat-rem').textContent, '~$468');
+  assert.match(h.elements.get('tm-bucket-lbl').textContent, /^7 天周配额 · .*后重置/);
+  assert.equal(h.elements.get('tm-bucket-pct').textContent, '78% 剩余');
+  assert.equal(h.elements.get('tm-bar-fill').style.width, '78%');
+  assert.equal(h.elements.get('tm-stat-rem').textContent, '$468');
   assert.equal(h.elements.get('tm-stat-spent').textContent, '$132.00');
 
-  // 2) Switch to 3x Carbon ($120*3 + $12 = $372 / $600 -> 38% remaining -> 7d ~38%)
+  // 2) Switch to 3x Carbon ($120*3 + $12 = $372 / $600 -> 38% remaining -> '7d 38%')
   h.elements.get('tm-weight-3').click();
   await h.flush();
-  assert.equal(h.elements.get('quota-amount').textContent, '7d ~38%');
+  assert.equal(h.elements.get('quota-amount').textContent, '7d 38%');
   assert.equal(h.elements.get('tm-weight-3').getAttribute('data-active'), 'true');
-  assert.equal(h.elements.get('tm-stat-rem').textContent, '~$228');
+  assert.equal(h.elements.get('tm-bucket-pct').textContent, '38% 剩余');
+  assert.equal(h.elements.get('tm-bar-fill').style.width, '38%');
+  assert.equal(h.elements.get('tm-stat-rem').textContent, '$228');
   assert.equal(h.elements.get('tm-stat-spent').textContent, '$372.00');
 
   // 3) Clear weekly cap -> falls back cleanly to pure spend display '7d $132'

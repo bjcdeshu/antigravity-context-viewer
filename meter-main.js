@@ -92,7 +92,7 @@ exports.ensureProxyEnvironment = ensureProxyEnvironment;
 
 let cachedMeterSource = '';
 let cachedMeterMtimeKey = '';
-let cachedMeterVersion = '3.5.0';
+let cachedMeterVersion = '3.5.1';
 function getMeterSource(forceReload = false) {
   try {
     const corePath = path.join(activeRuntimeRoot, 'meter-core.js');
@@ -157,6 +157,7 @@ function toPublicApiKeyLedgers(store) {
         ...(v.slotCreatedAt ? { slotCreatedAt: v.slotCreatedAt } : {}),
         ...(v.cycleResetDate ? { cycleResetDate: v.cycleResetDate } : {}),
         ...(v.cycleResetAt ? { cycleResetAt: v.cycleResetAt } : {}),
+        ...(v.lastSwitchCutoffAt ? { lastSwitchCutoffAt: v.lastSwitchCutoffAt } : {}),
         ...((v.pendingBaseline === true || v.pendingSwitchBaseline === true) ? { pendingBaseline: true } : {}),
         ...(v.lastExhaustion ? { lastExhaustion: v.lastExhaustion } : {}),
         rawSpentUSD: Number(v.rawSpentUSD) || 0,

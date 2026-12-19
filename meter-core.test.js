@@ -2867,7 +2867,7 @@ test('v3.5.0: Gemini Helium pricing, external provider exclusion, Team rolling 7
     todayKey: '2026-12-19'
   }).store;
 
-  const ev1x = evaluateTeamQuotaPool(store.slots['team:sorrelcraft.tech'], tp);
+  const ev1x = evaluateTeamQuotaPool(store.slots['team:sorrelcraft.tech'], tp, 1766110000000 + 86400 * 1000);
   assert.equal(ev1x.rawSpentUSD, 55);
   assert.equal(ev1x.weightedSpentUSD, 55);
   assert.equal(ev1x.carbonSpentUSD, 40);
@@ -2875,18 +2875,32 @@ test('v3.5.0: Gemini Helium pricing, external provider exclusion, Team rolling 7
   assert.equal(ev1x.otherSpentUSD, 3);
   assert.equal(ev1x.remainingUSD, 545);
   assert.equal(ev1x.remainingPct, 91);
-  assert.equal(ev1x.pillText, '7d ~91%');
+  assert.equal(ev1x.pillText, '7d 91%');
+  assert.equal(ev1x.compactPillText, '91%');
+  assert.equal(ev1x.countdownSpaced, '6d');
 
   store = configureTeamLedgerSlot(store, {
     slotId: tp.slotId,
     carbonWeight: 3,
     todayKey: '2026-12-19'
   }).store;
-  const ev3x = evaluateTeamQuotaPool(store.slots[tp.slotId], tp);
+  const ev3x = evaluateTeamQuotaPool(store.slots[tp.slotId], tp, 1766110000000 + 86400 * 1000);
   assert.equal(ev3x.rawSpentUSD, 55);
   assert.equal(ev3x.weightedSpentUSD, 135);
   assert.equal(ev3x.remainingUSD, 465);
-  assert.equal(ev3x.pillText, '7d ~78%');
+  assert.equal(ev3x.pillText, '7d 78%');
+
+  // Low-water (<=20%) appends compact reset countdown matching personal subscription ('7d 10% · 6d')
+  const lowWaterEv = evaluateTeamQuotaPool({
+    ...store.slots[tp.slotId],
+    summaryOnly: true,
+    carbonWeight: 1,
+    carbonSpentUSD: 540,
+    neonSpentUSD: 0,
+    otherSpentUSD: 0,
+    rawSpentUSD: 540
+  }, tp, 1766110000000 + 86400 * 1000);
+  assert.equal(lowWaterEv.pillText, '7d 10% · 6d');
 
   const ipcSummary = normalizeApiKeyLedgerStore({
     lastActiveMode: store.lastActiveMode,

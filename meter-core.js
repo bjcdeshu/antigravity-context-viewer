@@ -1062,6 +1062,9 @@
       billedTurnCount: 0,
       hidden: Boolean(options.hidden)
     };
+    if (!entry.slotCreatedAt && !entry.cycleResetAt) {
+      entry.slotCreatedAt = Number(entry.lastSwitchCutoffAt) || nowMs;
+    }
 
     if (options.capCleared === true || options.weeklyCapUSD === null || options.weeklyCapUSD === '') {
       delete entry.weeklyCapUSD;
@@ -1325,6 +1328,10 @@
 
     if (!entry.baselineTurnKeys || typeof entry.baselineTurnKeys !== 'object') entry.baselineTurnKeys = {};
     if (!entry.billedTurns || typeof entry.billedTurns !== 'object') entry.billedTurns = {};
+    if (!entry.slotCreatedAt && !entry.cycleResetAt) {
+      entry.slotCreatedAt = Number(entry.lastSwitchCutoffAt) || nowMs;
+      mutated = true;
+    }
 
     const isModeSwitch = Boolean(store.lastActiveMode && store.lastActiveMode !== slotId);
     const needsSwitchBaseline = Boolean(entry.pendingSwitchBaseline);
@@ -1797,7 +1804,7 @@
     };
   }
 
-  function evaluateTeamQuotaPool(slotEntry, teamProfile = null) {
+  function evaluateTeamQuotaPool(slotEntry, teamProfile = null, nowMs = Date.now()) {
     const hidden = Boolean(slotEntry?.hidden);
     const defaultCap = Math.max(1, Number(teamProfile?.defaultCapUSD) || 600);
     const capCleared = Boolean(slotEntry?.capCleared);
@@ -1814,6 +1821,26 @@
     const neonSpentUSD = Number(totals.neonSpentUSD.toFixed(4));
     const otherSpentUSD = Number(totals.otherSpentUSD.toFixed(4));
     const lastExhaustion = normalizeExhaustionSnapshot(slotEntry?.lastExhaustion);
+
+    const TEAM_CYCLE_MS = 7 * 86400 * 1000;
+    const evalNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const rawAnchorAt = Number(slotEntry?.cycleResetAt || slotEntry?.slotCreatedAt || slotEntry?.lastSwitchCutoffAt) || 0;
+    let cycleStartAt = rawAnchorAt;
+    let nextResetAt = 0;
+    let resetTimeIso = '';
+    let resetTimeZh = '';
+    let countdownCompact = '';
+    let countdownSpaced = '';
+    if (rawAnchorAt > 0) {
+      const periods = evalNowMs > rawAnchorAt ? Math.floor((evalNowMs - rawAnchorAt) / TEAM_CYCLE_MS) : 0;
+      cycleStartAt = rawAnchorAt + periods * TEAM_CYCLE_MS;
+      nextResetAt = cycleStartAt + TEAM_CYCLE_MS;
+      resetTimeIso = new Date(nextResetAt).toISOString();
+      resetTimeZh = formatResetTimeZh(resetTimeIso);
+      const cd = formatCountdownCompact(resetTimeIso, evalNowMs);
+      countdownCompact = cd.compact;
+      countdownSpaced = cd.spaced;
+    }
 
     if (capCleared || capUSD == null) {
       const usedText = rawSpentUSD >= 100 ? `$${rawSpentUSD.toFixed(0)}` : `$${rawSpentUSD.toFixed(2)}`;
@@ -1839,7 +1866,12 @@
         pillText: `7d ${usedText}`,
         compactPillText: usedText,
         cycleResetDate: String(slotEntry?.cycleResetDate || ''),
-        cycleResetAt: Number(slotEntry?.cycleResetAt || slotEntry?.slotCreatedAt) || 0,
+        cycleResetAt: cycleStartAt,
+        nextResetAt,
+        resetTimeIso,
+        resetTimeZh,
+        countdownCompact,
+        countdownSpaced,
         lastExhaustion
       };
     }
@@ -1850,6 +1882,9 @@
     const tone = (remainingUSD <= 0 || remainingPct <= 5)
       ? 'danger'
       : (remainingPct <= warnPct ? 'warn' : 'normal');
+    const baseText = `7d ${remainingPct}%`;
+    const showCountdownOnPill = remainingPct <= warnPct && Boolean(countdownCompact);
+    const pillText = showCountdownOnPill ? `${baseText} · ${countdownCompact}` : baseText;
     return {
       configured: true,
       capCleared: false,
@@ -1868,10 +1903,15 @@
       remainingFraction: Number(remainingFraction.toFixed(4)),
       remainingPct,
       tone,
-      pillText: `7d ~${remainingPct}%`,
-      compactPillText: `~${remainingPct}%`,
+      pillText,
+      compactPillText: `${remainingPct}%`,
       cycleResetDate: String(slotEntry?.cycleResetDate || ''),
-      cycleResetAt: Number(slotEntry?.cycleResetAt || slotEntry?.slotCreatedAt) || 0,
+      cycleResetAt: cycleStartAt,
+      nextResetAt,
+      resetTimeIso,
+      resetTimeZh,
+      countdownCompact,
+      countdownSpaced,
       lastExhaustion
     };
   }

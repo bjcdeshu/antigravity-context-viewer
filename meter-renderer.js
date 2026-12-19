@@ -66,7 +66,7 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.5.0';
+  const METER_VERSION = '3.5.1';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const QUOTA_RING_RADIUS = RING_RADIUS;
@@ -1142,13 +1142,27 @@
     </div>
 
     <div id="quota-view-team" hidden>
+      <div id="tm-quota-group" class="q-group" style="border-bottom:1px solid var(--ag-hairline);padding-bottom:9px;margin-bottom:9px">
+        <div class="q-group-hdr">
+          <span class="q-group-name"><span class="q-active-dot" title="当前活动模型池"></span><span id="tm-group-title">Gemini Models</span></span>
+        </div>
+        <div class="q-bucket">
+          <div class="q-bucket-top">
+            <span id="tm-bucket-lbl" class="q-bucket-lbl">7 天周配额</span>
+            <span id="tm-bucket-pct" class="q-bucket-pct" data-tone="normal">100% 剩余</span>
+          </div>
+          <div class="q-bar-track">
+            <div id="tm-bar-fill" class="q-bar-fill" data-tone="normal" style="width:100%"></div>
+          </div>
+        </div>
+      </div>
       <div id="tm-stats-wrap" class="key-stats">
         <div class="key-stat">
-          <div class="key-stat-label">预估池剩余</div>
+          <div class="key-stat-label">剩余额度</div>
           <div id="tm-stat-rem" class="key-stat-val">—</div>
         </div>
         <div class="key-stat">
-          <div id="tm-stat-spent-lbl" class="key-stat-label">近 7d 已用</div>
+          <div id="tm-stat-spent-lbl" class="key-stat-label">本轮已用</div>
           <div id="tm-stat-spent" class="key-stat-val">$0.00</div>
         </div>
         <div class="key-stat">
@@ -5376,7 +5390,7 @@
         }
         const tEntry = teamProfile.slotId ? (apiKeyLedgerStore.slots[teamProfile.slotId] || null) : null;
         const evalTeam = typeof evaluateTeamQuotaPool === 'function'
-          ? evaluateTeamQuotaPool(tEntry, teamProfile)
+          ? evaluateTeamQuotaPool(tEntry, teamProfile, Date.now())
           : {
               configured: true,
               capCleared: false,
@@ -5393,8 +5407,11 @@
               remainingFraction: 1,
               remainingPct: 100,
               tone: 'normal',
-              pillText: '7d ~100%',
-              compactPillText: '~100%',
+              pillText: '7d 100%',
+              compactPillText: '100%',
+              countdownCompact: '',
+              countdownSpaced: '',
+              resetTimeZh: '',
               lastExhaustion: null
             };
 
@@ -5436,27 +5453,29 @@
 
         tipEl?.setAttribute('data-quota-tone', evalTeam.tone || 'normal');
         const restartNote = quotaHostState.apiKeyStatus?.restartMessage ? ' · 通道已变更（待重启生效）' : '';
+        const resetCountdownSuffix = evalTeam.countdownSpaced
+          ? `${evalTeam.countdownSpaced} 后重置${evalTeam.resetTimeZh ? ` (${evalTeam.resetTimeZh})` : ''}`
+          : '';
+        const tierLabel = teamProfile.tierName || teamProfile.displayDomain || 'Gemini Team';
         if (evalTeam.configured && evalTeam.capUSD != null) {
-          const remSign = evalTeam.remainingUSD < 0 ? '-$' : '~$';
-          const remAbs = Math.abs(evalTeam.remainingUSD);
-          const remFmt = remAbs >= 100 ? remAbs.toFixed(0) : remAbs.toFixed(2);
-          const spentDesc = evalTeam.carbonWeight === 3
-            ? `3× 折算 $${evalTeam.weightedSpentUSD.toFixed(2)} / 原价 $${evalTeam.rawSpentUSD.toFixed(2)}`
-            : `近 7d 已用 $${evalTeam.rawSpentUSD.toFixed(2)}`;
+          const shownSpent = evalTeam.carbonWeight === 3 ? evalTeam.weightedSpentUSD : evalTeam.rawSpentUSD;
+          const detailSegs = [];
+          if (resetCountdownSuffix) detailSegs.push(`7d：${resetCountdownSuffix}`);
+          detailSegs.push(`已用 $${shownSpent.toFixed(2)} / $${evalTeam.capUSD.toFixed(0)}`);
           setTooltipContent('quota', {
-            title: `团队配额池估算（${teamProfile.displayDomain}${teamProfile.tierName ? ` · ${teamProfile.tierName}` : ''}）`,
-            pct: `预估剩余 ${remSign}${remFmt}（~${evalTeam.remainingPct}% · ${spentDesc}）`,
-            detail: `基准池 $${evalTeam.capUSD.toFixed(0)} · Carbon ${evalTeam.carbonWeight}× · 构成：${splitText}${restartNote}`
+            title: `Gemini Models · ${tierLabel}`,
+            pct: `7d ${evalTeam.remainingPct}% 剩余`,
+            detail: detailSegs.join(' · ') + restartNote
           });
         } else {
           setTooltipContent('quota', {
-            title: `团队近 7d 用量（${teamProfile.displayDomain}）`,
-            pct: `近 7 天累计 $${evalTeam.rawSpentUSD.toFixed(2)}`,
-            detail: `构成：${splitText} · 点击可设定周基准池上限${restartNote}`
+            title: `Gemini Models · ${tierLabel}`,
+            pct: `7d 已用 $${evalTeam.rawSpentUSD.toFixed(2)}`,
+            detail: `${resetCountdownSuffix ? `7d：${resetCountdownSuffix} · ` : ''}${splitText}${restartNote}`
           });
         }
 
-        if (pTitle) pTitle.textContent = '团队配额池估算';
+        if (pTitle) pTitle.textContent = '订阅配额水位';
         if (pPill) {
           pPill.textContent = teamProfile.displayDomain;
           pPill.hidden = false;
@@ -5470,6 +5489,9 @@
         if (viewAk) viewAk.hidden = true;
         if (viewTeam) viewTeam.hidden = false;
 
+        const tmBucketLbl = el('tm-bucket-lbl');
+        const tmBucketPct = el('tm-bucket-pct');
+        const tmBarFill = el('tm-bar-fill');
         const tmRem = el('tm-stat-rem');
         const tmSpentLbl = el('tm-stat-spent-lbl');
         const tmSpent = el('tm-stat-spent');
@@ -5477,17 +5499,37 @@
         const tmMeta = el('tm-breakdown-meta');
         const tmExBar = el('tm-exhausted-bar');
 
+        if (tmBucketLbl) {
+          tmBucketLbl.textContent = resetCountdownSuffix ? `7 天周配额 · ${resetCountdownSuffix}` : '7 天周配额';
+        }
         if (evalTeam.configured && evalTeam.capUSD != null) {
+          if (tmBucketPct) {
+            tmBucketPct.textContent = `${evalTeam.remainingPct}% 剩余`;
+            tmBucketPct.setAttribute('data-tone', evalTeam.tone || 'normal');
+          }
+          if (tmBarFill) {
+            tmBarFill.setAttribute('data-tone', evalTeam.tone || 'normal');
+            tmBarFill.style.width = `${Math.max(0, Math.min(100, evalTeam.remainingPct))}%`;
+          }
           const remAbs = Math.abs(evalTeam.remainingUSD);
           const remFmt = remAbs >= 100 ? remAbs.toFixed(0) : remAbs.toFixed(2);
           if (tmRem) {
-            tmRem.textContent = `${evalTeam.remainingUSD < 0 ? '-$' : '~$'}${remFmt}`;
+            tmRem.textContent = `${evalTeam.remainingUSD < 0 ? '-$' : '$'}${remFmt}`;
             tmRem.className = evalTeam.tone === 'danger'
               ? 'key-stat-val ak-stats-val-danger'
               : (evalTeam.tone === 'warn' ? 'key-stat-val ak-stats-val-warn' : 'key-stat-val');
           }
           if (tmCap) tmCap.textContent = `$${evalTeam.capUSD.toFixed(0)}`;
         } else {
+          if (tmBucketPct) {
+            tmBucketPct.textContent = `$${evalTeam.rawSpentUSD.toFixed(2)} 已用`;
+            tmBucketPct.setAttribute('data-tone', 'normal');
+          }
+          if (tmBarFill) {
+            const pctFill = Math.round((typeof evalTeam.remainingFraction === 'number' ? evalTeam.remainingFraction : 0) * 100);
+            tmBarFill.setAttribute('data-tone', 'normal');
+            tmBarFill.style.width = `${Math.max(0, Math.min(100, pctFill))}%`;
+          }
           if (tmRem) {
             tmRem.textContent = '仅计已用';
             tmRem.className = 'key-stat-val';
@@ -5495,7 +5537,7 @@
           if (tmCap) tmCap.textContent = '未设顶';
         }
         if (tmSpentLbl) {
-          tmSpentLbl.textContent = evalTeam.carbonWeight === 3 ? '3× 池折算' : '近 7d 已用';
+          tmSpentLbl.textContent = evalTeam.carbonWeight === 3 ? '3× 池折算' : '本轮已用';
         }
         if (tmSpent) {
           const shownSpent = evalTeam.carbonWeight === 3 ? evalTeam.weightedSpentUSD : evalTeam.rawSpentUSD;
@@ -5503,15 +5545,12 @@
         }
         if (tmMeta) {
           if (hotPending) {
-            tmMeta.textContent = '已升级至 v3.5.0，完整重启一次客户端后自动开启团队配额池独立记账。';
+            tmMeta.textContent = '已升级至 v3.5.1，完整重启一次客户端后自动开启团队配额池独立记账。';
           } else if (teamProfile.identityPending) {
             tmMeta.textContent = '正在向宿主同步组织域名以绑定独立账本…';
           } else {
-            const resetInfo = evalTeam.cycleResetAt && typeof formatResetTimeZh === 'function'
-              ? ` · 起算于 ${formatResetTimeZh(new Date(evalTeam.cycleResetAt).toISOString())}`
-              : '';
             const rawCross = evalTeam.carbonWeight === 3 ? `（1× 原价 $${evalTeam.rawSpentUSD.toFixed(2)}）` : '';
-            tmMeta.textContent = `本轮构成：${splitText}${rawCross}${resetInfo}`;
+            tmMeta.textContent = `本轮构成：${splitText}${rawCross}`;
           }
         }
         const pendingDisable = Boolean(teamProfile.identityPending || hotPending);
