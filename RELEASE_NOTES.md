@@ -1,3 +1,18 @@
+# Release Notes — v3.6.0
+
+## Antigravity Context & Token Viewer v3.6.0
+
+### Highlights
+1. **配额面板升级「账号与通道余量」跨账号同屏总览（完整不脱敏邮箱 + 实时回血推演）**
+   - 在维持顶栏 3 颗紧凑胶囊不变的前提下，将 `#panel-quota` 底部升级为**「账号与通道余量」**总览列表，同屏并列呈现所有登录过的个人订阅号、Workspace / `Gemini Team` 账号与本地加密托管的 API Key（无已存 Key 时亦常驻展示），面板顶部身份标签与列表行统一直接展示**完整不脱敏邮箱**（如 `admin@sorrelcraft.tech`、`hnsnwq@gmail.com`），支持对非当前历史账号二次确认（`×` → `删?`）一键清理。
+   - **个人订阅号离场快照与 `5h/7d` 到点自动回满推演**：完全不触碰、不重放任何 OAuth 凭证（零风控），基于本地持久化快照（`state/account-quotas.json`）与官方 `resetTime` 时间戳实时演算剩余倒计时；当系统时间跨过 `5h` 或 `7d` 重置点后自动推演回满为 `100% (已回满)`，无需盲切重登即可一眼判断哪个账号已满血可切。
+
+2. **Team / Workspace 账本升级按完整邮箱独立建槽（兜底同域名多席位隔离 + 历史无损迁移）**
+   - 将商业版 Team 槽位键由纯域名（`team:<domain>`）升级为按完整邮箱独立隔离（如 `team:admin@sorrelcraft.tech`、`team:seat2@sorrelcraft.tech`），首次识别完整邮箱时在主进程互斥锁内将既有 `team:<domain>` 账本（含已入账轮次、基线集合、周期起点与 `lastActiveMode`）无损原地迁移至对应邮箱槽位，零误触发切槽重置。
+   - 收紧切号轮询一致性：消除 `quotaStatusByOrigin (25s)` 与 `hostMetaByOrigin (60s)` 缓存 TTL 错位及 `cascadeModelConfigs` 跨账号残留，并补齐从 `v3.5.2` 免重启热刷新升级时渲染层即时补拉完整邮箱的零中断体验。
+
+---
+
 # Release Notes — v3.5.2
 
 ## Antigravity Context & Token Viewer v3.5.2

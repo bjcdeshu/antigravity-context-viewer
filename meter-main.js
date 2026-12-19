@@ -23,16 +23,23 @@ const {
   extractGeminiTurnsFromLiveRows,
   pollGeneratorMetadataJsonAsync
 } = require('./meter-collector');
+const meterCore = require('./meter-core');
 const {
   resolveApiKeySlotId,
+  buildTeamSlotId,
   isTeamSlotId,
   resolveManagedTeamProfile,
   normalizeApiKeyLedgerStore,
   anchorApiKeyLedgerSlot,
   configureTeamLedgerSlot,
   recordTeamExhaustionInStore,
-  reconcileApiKeyLedgerStore
-} = require('./meter-core');
+  reconcileApiKeyLedgerStore,
+  sanitizeAccountEmail,
+  migrateLegacyTeamDomainSlot,
+  normalizeAccountQuotaStore,
+  upsertAccountQuotaSnapshot,
+  removeAccountQuotaEntry
+} = meterCore;
 const {
   createApiKeyVault,
   resolveUniqueMatchedVaultItem
@@ -92,7 +99,7 @@ exports.ensureProxyEnvironment = ensureProxyEnvironment;
 
 let cachedMeterSource = '';
 let cachedMeterMtimeKey = '';
-let cachedMeterVersion = '3.5.2';
+let cachedMeterVersion = '3.6.0';
 function getMeterSource(forceReload = false) {
   try {
     const corePath = path.join(activeRuntimeRoot, 'meter-core.js');
@@ -140,6 +147,45 @@ function writePersistedApiKeyLedgers(nextStore, opts = {}) {
   return safeStore;
 }
 
+function safeNormalizeAccountQuotaStore(raw) {
+  if (typeof normalizeAccountQuotaStore === 'function') {
+    return normalizeAccountQuotaStore(raw);
+  }
+  return {
+    version: 1,
+    accounts: (raw && typeof raw === 'object' && raw.accounts && typeof raw.accounts === 'object') ? { ...raw.accounts } : {}
+  };
+}
+
+function getAccountQuotasFilePath() {
+  return path.join(getEffectiveStateDir(), 'state', 'account-quotas.json');
+}
+
+function readPersistedAccountQuotas() {
+  try {
+    const fp = getAccountQuotasFilePath();
+    if (!fs.existsSync(fp)) return safeNormalizeAccountQuotaStore(null);
+    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    return safeNormalizeAccountQuotaStore(parsed);
+  } catch {
+    return safeNormalizeAccountQuotaStore(null);
+  }
+}
+
+function writePersistedAccountQuotas(nextStore, opts = {}) {
+  const safeStore = safeNormalizeAccountQuotaStore(nextStore);
+  try {
+    const fp = getAccountQuotasFilePath();
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    const tmp = `${fp}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(safeStore, null, 2), 'utf8');
+    fs.renameSync(tmp, fp);
+  } catch (err) {
+    if (opts && opts.throwOnError) throw err;
+  }
+  return safeStore;
+}
+
 function toPublicApiKeyLedgers(store) {
   const norm = normalizeApiKeyLedgerStore(store);
   const publicSlots = {};
@@ -160,6 +206,9 @@ function toPublicApiKeyLedgers(store) {
         ...(v.lastSwitchCutoffAt ? { lastSwitchCutoffAt: v.lastSwitchCutoffAt } : {}),
         ...((v.pendingBaseline === true || v.pendingSwitchBaseline === true) ? { pendingBaseline: true } : {}),
         ...(v.lastExhaustion ? { lastExhaustion: v.lastExhaustion } : {}),
+        ...(v.accountEmail ? { accountEmail: v.accountEmail } : {}),
+        ...(v.accountDomain ? { accountDomain: v.accountDomain } : {}),
+        ...(v.tierName ? { tierName: v.tierName } : {}),
         rawSpentUSD: Number(v.rawSpentUSD) || 0,
         carbonSpentUSD: Number(v.carbonSpentUSD) || 0,
         neonSpentUSD: Number(v.neonSpentUSD) || 0,
@@ -194,6 +243,7 @@ let lastKnownApiKeyStatus = null;
 let lastKnownTeamProfile = null;
 let lastKnownQuotaModeResolved = false;
 let lastKnownAccountIdentity = '';
+let lastKnownActiveEmail = '';
 let quotaRequestSeq = 0;
 let committedQuotaSeq = 0;
 // Immutable for the running language_server process lifetime: tracks which key (if any) actually bills requests right now,
@@ -784,6 +834,7 @@ function registerIpcOnce() {
           teamLedgerSupported: true,
           json: out.json,
           ledgerStore: toPublicApiKeyLedgers(readPersistedApiKeyLedgers()),
+          accountQuotas: readPersistedAccountQuotas(),
           runningSlot: getPublicRunningSlot(),
           vault: apiKeyVault.listPublicItems()
         };
@@ -797,20 +848,24 @@ function registerIpcOnce() {
           await migratePendingVaultLedgerSlot(bound.matchedVaultId, bound.hostSlotId, akStatus);
         }
       }
-      if (Array.isArray(out.payload?.cascadeModelConfigs) && out.payload.cascadeModelConfigs.length > 0) {
-        lastCascadeModelConfigs = out.payload.cascadeModelConfigs;
-      }
       const quotaObservedAt = Date.now();
       const runningStatus = getEffectiveRunningApiKeyStatus(akStatus);
+      const curAccountIdentity = `${out.payload?.accountEmail || ''}|${out.payload?.accountDomain || ''}|${out.payload?.userTier?.id || ''}`;
+      const prevAccountIdentity = lastKnownAccountIdentity;
+      const incomingConfigs = Array.isArray(out.payload?.cascadeModelConfigs) ? out.payload.cascadeModelConfigs : [];
+      if (incomingConfigs.length > 0) {
+        lastCascadeModelConfigs = incomingConfigs;
+      } else if (!out.payload?.stale && prevAccountIdentity && curAccountIdentity !== prevAccountIdentity) {
+        lastCascadeModelConfigs = [];
+      }
       const teamProfile = resolveManagedTeamProfile({
         apiKeyStatus: runningStatus,
         quotaSummary: out.payload?.quotaSummary,
         userTier: out.payload?.userTier,
+        accountEmail: out.payload?.accountEmail,
         accountDomain: out.payload?.accountDomain,
         cascadeModelConfigs: lastCascadeModelConfigs
       });
-      const curAccountIdentity = `${out.payload?.accountDomain || ''}|${out.payload?.userTier?.id || ''}`;
-      const prevAccountIdentity = lastKnownAccountIdentity;
       let enteredUnverifiedQuotaInterval = false;
       if (!out.payload?.stale) {
         if (prevAccountIdentity && curAccountIdentity !== prevAccountIdentity) {
@@ -819,18 +874,24 @@ function registerIpcOnce() {
         lastKnownTeamProfile = teamProfile;
         lastKnownQuotaModeResolved = true;
         lastKnownAccountIdentity = curAccountIdentity;
+        lastKnownActiveEmail = typeof sanitizeAccountEmail === 'function'
+          ? sanitizeAccountEmail(out.payload?.accountEmail || '')
+          : String(out.payload?.accountEmail || '').trim().toLowerCase();
       } else {
-        const hasFreshIdentity = Boolean(out.payload?.accountDomain || out.payload?.userTier?.id);
+        const hasFreshIdentity = Boolean(out.payload?.accountEmail || out.payload?.accountDomain || out.payload?.userTier?.id);
         const sameVerifiedIdentity = Boolean(
           hasFreshIdentity &&
           lastKnownAccountIdentity &&
-          lastKnownAccountIdentity !== '|' &&
+          lastKnownAccountIdentity !== '||' &&
           curAccountIdentity === lastKnownAccountIdentity
         );
         if (!sameVerifiedIdentity) {
           lastKnownTeamProfile = null;
           lastKnownQuotaModeResolved = false;
           lastKnownAccountIdentity = hasFreshIdentity ? curAccountIdentity : '';
+          if (incomingConfigs.length === 0) {
+            lastCascadeModelConfigs = [];
+          }
           enteredUnverifiedQuotaInterval = true;
           invalidateSharedRecentTurnsCache();
         }
@@ -848,7 +909,41 @@ function registerIpcOnce() {
         });
       }
       const effectiveTeam = lastKnownQuotaModeResolved ? lastKnownTeamProfile : null;
+      const observedActiveEmail = lastKnownActiveEmail;
       const isStalePendingOrg = Boolean(out.payload?.stale && effectiveTeam?.active && effectiveTeam.identityPending);
+      if (reqSeq === committedQuotaSeq && !out.payload?.stale && !runningStatus?.active && effectiveTeam?.active && effectiveTeam.email && typeof migrateLegacyTeamDomainSlot === 'function') {
+        await runLedgerExclusive(() => {
+          if (reqSeq !== committedQuotaSeq) return;
+          const cur = readPersistedApiKeyLedgers();
+          const mig = migrateLegacyTeamDomainSlot(cur, effectiveTeam);
+          if (mig.mutated) writePersistedApiKeyLedgers(mig.store);
+        });
+      }
+      if (
+        reqSeq === committedQuotaSeq &&
+        !out.payload?.stale &&
+        !runningStatus?.active &&
+        !runningStatus?.statusUnknown &&
+        observedActiveEmail &&
+        typeof upsertAccountQuotaSnapshot === 'function'
+      ) {
+        await runLedgerExclusive(() => {
+          if (reqSeq !== committedQuotaSeq) return;
+          const curQuotas = readPersistedAccountQuotas();
+          const up = upsertAccountQuotaSnapshot(curQuotas, {
+            accountEmail: observedActiveEmail,
+            accountDomain: out.payload?.accountDomain,
+            userTier: out.payload?.userTier,
+            quotaSummary: out.payload?.quotaSummary,
+            teamProfile: effectiveTeam,
+            apiKeyStatus: runningStatus,
+            cascadeModelConfigs: lastCascadeModelConfigs,
+            stale: false,
+            nowMs: quotaObservedAt
+          });
+          if (up && up.mutated) writePersistedAccountQuotas(up.store);
+        });
+      }
       const needsBaseline = doesRunningSlotNeedFreshBaseline(runningStatus, effectiveTeam);
       if (needsBaseline) {
         invalidateSharedRecentTurnsCache();
@@ -883,6 +978,7 @@ function registerIpcOnce() {
           teamLedgerSupported: true,
           json: out.json,
           ledgerStore: toPublicApiKeyLedgers(readPersistedApiKeyLedgers()),
+          accountQuotas: readPersistedAccountQuotas(),
           runningSlot: getPublicRunningSlot(),
           vault: apiKeyVault.listPublicItems()
         };
@@ -902,6 +998,7 @@ function registerIpcOnce() {
         teamLedgerSupported: true,
         json: out.json,
         ledgerStore,
+        accountQuotas: readPersistedAccountQuotas(),
         runningSlot: getPublicRunningSlot(),
         vault: apiKeyVault.listPublicItems()
       };
@@ -911,9 +1008,90 @@ function registerIpcOnce() {
         teamLedgerSupported: true,
         error: e.message,
         ledgerStore: toPublicApiKeyLedgers(readPersistedApiKeyLedgers()),
+        accountQuotas: readPersistedAccountQuotas(),
         runningSlot: getPublicRunningSlot(),
         vault: apiKeyVault.listPublicItems()
       };
+    }
+  });
+
+  ipcMain.handle('context-meter:account-quotas', async (event, action, payload) => {
+    const url = isLocalMainFrameSender(event);
+    if (!url) throw new Error('仅允许本机主聊天窗口');
+    try {
+      if (action === 'list') {
+        return {
+          ok: true,
+          accountQuotas: readPersistedAccountQuotas(),
+          ledgerStore: toPublicApiKeyLedgers(readPersistedApiKeyLedgers())
+        };
+      }
+      if (action === 'remove' && payload && typeof payload === 'object') {
+        const rawEmail = String(payload.email || '').trim();
+        const cleanEmail = typeof sanitizeAccountEmail === 'function'
+          ? sanitizeAccountEmail(rawEmail)
+          : rawEmail.toLowerCase();
+        const explicitTeamSlotId = String(payload.teamSlotId || '').trim().slice(0, 48);
+        const runningStatus = getEffectiveRunningApiKeyStatus();
+        const isSubActive = !runningStatus?.active;
+        if (isSubActive && cleanEmail && lastKnownActiveEmail && cleanEmail === lastKnownActiveEmail) {
+          return { ok: false, error: '当前正在登录使用的账号不可移除' };
+        }
+        if (
+          isSubActive &&
+          explicitTeamSlotId &&
+          isTeamSlotId(explicitTeamSlotId) &&
+          lastKnownTeamProfile?.active &&
+          lastKnownTeamProfile.slotId === explicitTeamSlotId
+        ) {
+          return { ok: false, error: '当前正在登录使用的账号不可移除' };
+        }
+        return await runLedgerExclusive(() => {
+          let removedRecord = null;
+          let nextQuotas = readPersistedAccountQuotas();
+          if (cleanEmail && typeof removeAccountQuotaEntry === 'function') {
+            const rem = removeAccountQuotaEntry(nextQuotas, cleanEmail);
+            removedRecord = rem.removedRecord || null;
+            if (rem.mutated) {
+              nextQuotas = writePersistedAccountQuotas(rem.store, { throwOnError: true });
+            } else {
+              nextQuotas = rem.store;
+            }
+          }
+          const candidateTeamSlots = new Set(
+            [
+              explicitTeamSlotId,
+              removedRecord?.teamSlotId,
+              cleanEmail && typeof buildTeamSlotId === 'function' ? buildTeamSlotId(cleanEmail) : ''
+            ].filter(s => s && isTeamSlotId(s))
+          );
+          const curLedgers = readPersistedApiKeyLedgers();
+          let ledgersMutated = false;
+          for (const tsId of candidateTeamSlots) {
+            if (
+              curLedgers.slots[tsId] &&
+              !(isSubActive && lastKnownTeamProfile?.active && lastKnownTeamProfile.slotId === tsId)
+            ) {
+              delete curLedgers.slots[tsId];
+              if (curLedgers.lastActiveMode === tsId) {
+                curLedgers.lastActiveMode = '';
+              }
+              ledgersMutated = true;
+            }
+          }
+          if (ledgersMutated) {
+            writePersistedApiKeyLedgers(curLedgers, { throwOnError: true });
+          }
+          return {
+            ok: true,
+            accountQuotas: nextQuotas,
+            ledgerStore: toPublicApiKeyLedgers(curLedgers)
+          };
+        });
+      }
+      return { ok: false, error: '不支持的账号余量操作' };
+    } catch (e) {
+      return { ok: false, error: e?.message || '账号余量操作失败' };
     }
   });
 

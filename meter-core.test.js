@@ -3973,3 +3973,385 @@ test('v3.6.0 regression: transient empty GetCascadeTrajectoryGeneratorMetadata n
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('v3.6.0: cross-account quota snapshots, time-extrapolated 5h/7d recovery, and per-email Team slot isolation & lossless migration', () => {
+  const {
+    sanitizeAccountEmail,
+    buildTeamSlotId,
+    resolveManagedTeamProfile,
+    normalizeApiKeyLedgerStore,
+    configureTeamLedgerSlot,
+    migrateLegacyTeamDomainSlot,
+    reconcileApiKeyLedgerStore,
+    normalizeAccountQuotaStore,
+    upsertAccountQuotaSnapshot,
+    removeAccountQuotaEntry,
+    evaluateStoredAccountQuota
+  } = require('./meter-core');
+
+  // 1) sanitizeAccountEmail validation & normalization
+  assert.equal(sanitizeAccountEmail('  Admin.User+1@SorrelCraft.Tech  '), 'admin.user+1@sorrelcraft.tech');
+  assert.equal(sanitizeAccountEmail('hnsnwq@gmail.com'), 'hnsnwq@gmail.com');
+  assert.equal(sanitizeAccountEmail('user_name-2@sub.example.co.uk'), 'user_name-2@sub.example.co.uk');
+  assert.equal(sanitizeAccountEmail(''), '');
+  assert.equal(sanitizeAccountEmail('   '), '');
+  assert.equal(sanitizeAccountEmail('no-at-sign.com'), '');
+  assert.equal(sanitizeAccountEmail('a@b@gmail.com'), '');
+  assert.equal(sanitizeAccountEmail('a b@gmail.com'), '');
+  assert.equal(sanitizeAccountEmail('.leading@gmail.com'), '');
+  assert.equal(sanitizeAccountEmail('trailing.@gmail.com'), '');
+  assert.equal(sanitizeAccountEmail('bad!char@gmail.com'), '');
+  assert.equal(sanitizeAccountEmail('user@nodot'), '');
+  assert.equal(sanitizeAccountEmail('user@bad!dom.com'), '');
+  assert.equal(sanitizeAccountEmail(`${'a'.repeat(65)}@gmail.com`), '');
+  assert.equal(sanitizeAccountEmail(`${'a'.repeat(64)}@${'b'.repeat(90)}.example.com`), '');
+
+  // 2) Per-email buildTeamSlotId & resolveManagedTeamProfile
+  assert.equal(buildTeamSlotId('admin@sorrelcraft.tech'), 'team:admin@sorrelcraft.tech');
+  assert.equal(buildTeamSlotId('sorrelcraft.tech'), 'team:sorrelcraft.tech');
+  assert.equal(buildTeamSlotId(''), '');
+  const longEmail = 'very.long.seat.account.identifier@enterprise-sub.sorrelcraft.tech';
+  const longSlot = buildTeamSlotId(longEmail);
+  assert.equal(longSlot.length, 48);
+  assert.match(longSlot, /^team:very\.long\.seat\.account\.identifier@_[0-9a-f]{8}$/);
+  assert.equal(buildTeamSlotId(longEmail), longSlot, 'Hashed long email slotId must be deterministic');
+
+  const teamQuotaSummary = {
+    groups: [
+      { displayName: 'Gemini Models', description: 'Your Gemini usage draws from your quota, managed by your administrator.' }
+    ]
+  };
+  const tpAdmin = resolveManagedTeamProfile({
+    apiKeyStatus: { active: false },
+    quotaSummary: teamQuotaSummary,
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    accountEmail: 'Admin@SorrelCraft.Tech',
+    accountDomain: 'sorrelcraft.tech'
+  });
+  assert.equal(tpAdmin.active, true);
+  assert.equal(tpAdmin.email, 'admin@sorrelcraft.tech');
+  assert.equal(tpAdmin.domain, 'sorrelcraft.tech');
+  assert.equal(tpAdmin.slotId, 'team:admin@sorrelcraft.tech');
+  assert.equal(tpAdmin.legacyDomainSlotId, 'team:sorrelcraft.tech');
+  assert.equal(tpAdmin.displayDomain, 'sorrelcraft.tech');
+  assert.equal(tpAdmin.displayIdentity, 'admin@sorrelcraft.tech');
+
+  const tpSeat2 = resolveManagedTeamProfile({
+    apiKeyStatus: { active: false },
+    quotaSummary: teamQuotaSummary,
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    accountEmail: 'seat2@sorrelcraft.tech'
+  });
+  assert.equal(tpSeat2.slotId, 'team:seat2@sorrelcraft.tech');
+  assert.equal(tpSeat2.domain, 'sorrelcraft.tech');
+  assert.equal(tpSeat2.legacyDomainSlotId, 'team:sorrelcraft.tech');
+
+  // 3) Lossless migration from legacy team:<domain> -> team:<email> without false isModeSwitch reset
+  const tCreate = Date.parse('2026-12-18T00:00:00Z');
+  const tTurn1 = Date.parse('2026-12-19T08:00:00Z');
+  const tTurn2 = Date.parse('2026-12-19T09:00:00Z');
+  const legacyStore = {
+    lastActiveMode: 'team:sorrelcraft.tech',
+    slots: {
+      'team:sorrelcraft.tech': {
+        kind: 'team',
+        ledgerVersion: 3,
+        weeklyCapUSD: 800,
+        warnRemainingPct: 25,
+        carbonWeight: 3,
+        slotCreatedAt: tCreate,
+        lastSwitchCutoffAt: tCreate,
+        baselineTurnKeys: { 'c_pre:0': '2026-12-18' },
+        billedTurns: { 'c_admin:t1': [40, '2026-12-19', 'gemini-4-carbon'] },
+        rawSpentUSD: 40,
+        carbonSpentUSD: 40,
+        neonSpentUSD: 0,
+        otherSpentUSD: 0,
+        weightedSpentUSD: 120,
+        spentUSD: 120,
+        billedTurnCount: 1,
+        hidden: false
+      }
+    }
+  };
+
+  // Explicit migrateLegacyTeamDomainSlot
+  const directMig = migrateLegacyTeamDomainSlot(legacyStore, tpAdmin);
+  assert.equal(directMig.mutated, true);
+  assert.equal(directMig.store.slots['team:sorrelcraft.tech'], undefined);
+  assert.equal(directMig.store.lastActiveMode, 'team:admin@sorrelcraft.tech');
+  const migSlot = directMig.store.slots['team:admin@sorrelcraft.tech'];
+  assert.equal(migSlot.accountEmail, 'admin@sorrelcraft.tech');
+  assert.equal(migSlot.accountDomain, 'sorrelcraft.tech');
+  assert.equal(migSlot.tierName, 'Gemini Teams Standard');
+  assert.equal(migSlot.weeklyCapUSD, 800);
+  assert.equal(migSlot.carbonWeight, 3);
+  assert.equal(migSlot.slotCreatedAt, tCreate);
+  assert.equal(migSlot.rawSpentUSD, 40);
+  assert.equal(migSlot.weightedSpentUSD, 120);
+  assert.equal(migSlot.baselineTurnKeys['c_pre:0'], '2026-12-18');
+  assert.ok(migSlot.billedTurns['c_admin:t1']);
+
+  // Second call is idempotent; updating tierName stamps metadata
+  assert.equal(migrateLegacyTeamDomainSlot(directMig.store, tpAdmin).mutated, false);
+  const tierUpdate = migrateLegacyTeamDomainSlot(directMig.store, { ...tpAdmin, tierName: 'Gemini Team Premium' });
+  assert.equal(tierUpdate.mutated, true);
+  assert.equal(tierUpdate.store.slots['team:admin@sorrelcraft.tech'].tierName, 'Gemini Team Premium');
+
+  // normalizeApiKeyLedgerStore & configureTeamLedgerSlot preserve Team metadata
+  const roundTripped = normalizeApiKeyLedgerStore(JSON.parse(JSON.stringify(directMig.store)));
+  assert.equal(roundTripped.slots['team:admin@sorrelcraft.tech'].accountEmail, 'admin@sorrelcraft.tech');
+  assert.equal(roundTripped.slots['team:admin@sorrelcraft.tech'].accountDomain, 'sorrelcraft.tech');
+  assert.equal(roundTripped.slots['team:admin@sorrelcraft.tech'].tierName, 'Gemini Teams Standard');
+
+  const configured = configureTeamLedgerSlot(roundTripped, {
+    slotId: 'team:admin@sorrelcraft.tech',
+    weeklyCapUSD: 750,
+    todayKey: '2026-12-19',
+    nowMs: tTurn2
+  }).store;
+  assert.equal(configured.slots['team:admin@sorrelcraft.tech'].accountEmail, 'admin@sorrelcraft.tech');
+  assert.equal(configured.slots['team:admin@sorrelcraft.tech'].accountDomain, 'sorrelcraft.tech');
+  assert.equal(configured.slots['team:admin@sorrelcraft.tech'].tierName, 'Gemini Teams Standard');
+  assert.equal(configured.slots['team:admin@sorrelcraft.tech'].weeklyCapUSD, 750);
+
+  // Seamless auto-migration inside reconcileApiKeyLedgerStore preserves prior spend + bills new turn without false switch reset
+  const autoRec = reconcileApiKeyLedgerStore(legacyStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tpAdmin,
+    turns: [
+      ['c_pre:0', '2026-12-18', 25, 'gemini-4-carbon', 25, tCreate - 1000],
+      ['c_admin:t1', '2026-12-19', 40, 'gemini-4-carbon', 40, tTurn1],
+      ['c_admin:t2', '2026-12-19', 15, 'gemini-4-neon', 15, tTurn2]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-19',
+    nowMs: tTurn2 + 5000
+  });
+  assert.equal(autoRec.mutated, true);
+  assert.equal(autoRec.store.lastActiveMode, 'team:admin@sorrelcraft.tech');
+  assert.equal(autoRec.store.slots['team:sorrelcraft.tech'], undefined);
+  assert.equal(autoRec.store.slots['team:admin@sorrelcraft.tech'].rawSpentUSD, 55);
+  assert.equal(autoRec.store.slots['team:admin@sorrelcraft.tech'].weightedSpentUSD, 135);
+  assert.equal(autoRec.store.slots['team:admin@sorrelcraft.tech'].weeklyCapUSD, 800);
+  assert.equal(autoRec.store.slots['team:admin@sorrelcraft.tech'].slotCreatedAt, tCreate);
+
+  // Seat 2 under the same domain gets its own isolated slot without touching admin's slot
+  const tSeat2Start = Date.parse('2026-12-19T10:00:00Z');
+  const tSeat2Turn = Date.parse('2026-12-19T10:05:00Z');
+  let multiSeatStore = reconcileApiKeyLedgerStore(autoRec.store, {
+    apiKeyStatus: { active: false },
+    teamProfile: tpSeat2,
+    turns: [
+      ['c_admin:t1', '2026-12-19', 40, 'gemini-4-carbon', 40, tTurn1],
+      ['c_admin:t2', '2026-12-19', 15, 'gemini-4-neon', 15, tTurn2]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-19',
+    nowMs: tSeat2Start
+  }).store;
+  multiSeatStore = reconcileApiKeyLedgerStore(multiSeatStore, {
+    apiKeyStatus: { active: false },
+    teamProfile: tpSeat2,
+    turns: [
+      ['c_admin:t1', '2026-12-19', 40, 'gemini-4-carbon', 40, tTurn1],
+      ['c_admin:t2', '2026-12-19', 15, 'gemini-4-neon', 15, tTurn2],
+      ['c_seat2:s1', '2026-12-19', 12.5, 'gemini-4-neon', 12.5, tSeat2Turn]
+    ],
+    turnsReady: true,
+    snapshotComplete: true,
+    todayKey: '2026-12-19',
+    nowMs: tSeat2Turn + 1000
+  }).store;
+  assert.equal(multiSeatStore.slots['team:admin@sorrelcraft.tech'].rawSpentUSD, 55, 'Admin slot must remain untouched');
+  assert.equal(multiSeatStore.slots['team:seat2@sorrelcraft.tech'].rawSpentUSD, 12.5, 'Seat 2 must track its own spend independently');
+  assert.equal(multiSeatStore.slots['team:seat2@sorrelcraft.tech'].accountEmail, 'seat2@sorrelcraft.tech');
+  assert.equal(multiSeatStore.slots['team:seat2@sorrelcraft.tech'].accountDomain, 'sorrelcraft.tech');
+
+  // 4) Multi-account quota registry: upsert, guards, 24-account cap, and remove
+  const t0 = Date.parse('2026-12-19T10:00:00Z');
+  const reset5hIso = '2026-12-19T12:30:00.000Z'; // +2h30m from t0
+  const reset7dIso = '2026-12-23T08:00:00.000Z'; // +3d22h from t0
+  const personalQuotaSummary = {
+    groups: [
+      {
+        displayName: 'Claude and GPT models',
+        buckets: [
+          { bucketId: 'cg-5h', displayName: '5h', window: '5h', remainingFraction: 0.1, resetTime: reset5hIso }
+        ]
+      },
+      {
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'gem-5h', displayName: '5h', window: '5h', remainingFraction: 0.4, resetTime: reset5hIso },
+          { bucketId: 'gem-7d', displayName: '7d', window: '7d', remainingFraction: 0.62, resetTime: reset7dIso }
+        ]
+      }
+    ]
+  };
+
+  // Guards: stale, active API key, statusUnknown, invalid email -> no mutation
+  assert.equal(upsertAccountQuotaSnapshot(null, {
+    accountEmail: 'hnsnwq@gmail.com',
+    quotaSummary: personalQuotaSummary,
+    stale: true,
+    nowMs: t0
+  }).mutated, false);
+  assert.equal(upsertAccountQuotaSnapshot(null, {
+    accountEmail: 'hnsnwq@gmail.com',
+    quotaSummary: personalQuotaSummary,
+    apiKeyStatus: { active: true },
+    nowMs: t0
+  }).mutated, false);
+  assert.equal(upsertAccountQuotaSnapshot(null, {
+    accountEmail: 'hnsnwq@gmail.com',
+    quotaSummary: personalQuotaSummary,
+    apiKeyStatus: { active: false, statusUnknown: true },
+    nowMs: t0
+  }).mutated, false);
+  assert.equal(upsertAccountQuotaSnapshot(null, {
+    accountEmail: 'not-an-email',
+    quotaSummary: personalQuotaSummary,
+    nowMs: t0
+  }).mutated, false);
+
+  let qStore = upsertAccountQuotaSnapshot(null, {
+    accountEmail: 'Hnsnwq@Gmail.com',
+    userTier: { id: 'pro', name: 'Google AI Pro' },
+    quotaSummary: personalQuotaSummary,
+    apiKeyStatus: { active: false },
+    nowMs: t0
+  }).store;
+  assert.equal(qStore.version, 1);
+  assert.ok(qStore.accounts['hnsnwq@gmail.com']);
+  assert.equal(qStore.accounts['hnsnwq@gmail.com'].kind, 'personal');
+  assert.equal(qStore.accounts['hnsnwq@gmail.com'].domain, 'gmail.com');
+  assert.equal(qStore.accounts['hnsnwq@gmail.com'].groups.length, 2);
+
+  // Upsert Team account
+  const upTeam = upsertAccountQuotaSnapshot(qStore, {
+    accountEmail: 'admin@sorrelcraft.tech',
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    quotaSummary: teamQuotaSummary,
+    apiKeyStatus: { active: false },
+    nowMs: t0 + 1000
+  });
+  assert.equal(upTeam.mutated, true);
+  qStore = upTeam.store;
+  assert.equal(qStore.accounts['admin@sorrelcraft.tech'].kind, 'team');
+  assert.equal(qStore.accounts['admin@sorrelcraft.tech'].teamSlotId, 'team:admin@sorrelcraft.tech');
+  assert.deepEqual(qStore.accounts['admin@sorrelcraft.tech'].groups, []);
+
+  // Upsert 2nd Team seat
+  qStore = upsertAccountQuotaSnapshot(qStore, {
+    accountEmail: 'seat2@sorrelcraft.tech',
+    teamProfile: tpSeat2,
+    quotaSummary: teamQuotaSummary,
+    apiKeyStatus: { active: false },
+    nowMs: t0 + 2000
+  }).store;
+  assert.equal(qStore.accounts['seat2@sorrelcraft.tech'].teamSlotId, 'team:seat2@sorrelcraft.tech');
+
+  // 5) evaluateStoredAccountQuota: personal pre-reset countdowns & post-reset 5h auto-recovery
+  const personalRec = qStore.accounts['hnsnwq@gmail.com'];
+  const evalBefore = evaluateStoredAccountQuota(personalRec, { nowMs: t0 });
+  assert.equal(evalBefore.kind, 'personal');
+  assert.equal(evalBefore.hasQuota, true);
+  assert.equal(evalBefore.activeGroup.displayName, 'Gemini Models', 'Must prefer Gemini group over tighter non-Gemini group');
+  assert.equal(evalBefore.bottleneck.windowCode, '5h');
+  assert.equal(evalBefore.remainingPct, 40);
+  assert.equal(evalBefore.tone, 'normal');
+  assert.equal(evalBefore.summaryText, '5h 40% (2h30m) · 7d 62% (3d22h)');
+  assert.ok(evalBefore.detailText.includes('5h ') && evalBefore.detailText.includes('7d '));
+
+  // Time advances past 5h reset (13:00Z > 12:30Z), while 7d is still 3d19h away
+  const tAfter5h = Date.parse('2026-12-19T13:00:00Z');
+  const evalAfter5h = evaluateStoredAccountQuota(personalRec, { nowMs: tAfter5h });
+  const b5hAfter = evalAfter5h.activeGroup.buckets.find(b => b.windowCode === '5h');
+  const b7dAfter = evalAfter5h.activeGroup.buckets.find(b => b.windowCode === '7d');
+  assert.equal(b5hAfter.recovered, true);
+  assert.equal(b5hAfter.remainingFraction, 1);
+  assert.equal(b5hAfter.remainingPct, 100);
+  assert.equal(b5hAfter.countdownCompact, '');
+  assert.equal(b5hAfter.resetTimeIso, '');
+  assert.equal(b7dAfter.recovered, false);
+  assert.equal(b7dAfter.remainingPct, 62);
+  assert.equal(b7dAfter.countdownCompact, '3d19h');
+  assert.equal(evalAfter5h.bottleneck.windowCode, '7d');
+  assert.equal(evalAfter5h.remainingPct, 62);
+  assert.equal(evalAfter5h.summaryText, '5h 100% (已回满) · 7d 62% (3d19h)');
+  assert.ok(evalAfter5h.detailText.includes('已过重置点自动回满'));
+
+  // Time advances past both 5h and 7d resets
+  const tAfter7d = Date.parse('2026-12-24T00:00:00Z');
+  const evalAfter7d = evaluateStoredAccountQuota(personalRec, { nowMs: tAfter7d });
+  assert.equal(evalAfter7d.remainingPct, 100);
+  assert.equal(evalAfter7d.summaryText, '5h 100% (已回满) · 7d 100% (已回满)');
+
+  // 6) evaluateStoredAccountQuota: Team account with configured cap vs capCleared
+  const evalAdminTeam = evaluateStoredAccountQuota(qStore.accounts['admin@sorrelcraft.tech'], {
+    ledgerStore: multiSeatStore,
+    nowMs: tCreate + 86400 * 1000 // 6d remaining in 7d cycle
+  });
+  assert.equal(evalAdminTeam.kind, 'team');
+  assert.equal(evalAdminTeam.hasQuota, true);
+  assert.equal(evalAdminTeam.teamEval.capUSD, 800);
+  assert.equal(evalAdminTeam.teamEval.weightedSpentUSD, 135);
+  assert.equal(evalAdminTeam.teamEval.remainingUSD, 665);
+  assert.equal(evalAdminTeam.remainingPct, 83);
+  assert.equal(evalAdminTeam.summaryText, '7d 83% · 剩 $665 · 6d');
+  assert.ok(evalAdminTeam.detailText.startsWith('周基准池 $800 · 6d 后重置 ('));
+
+  // Unanchored (capCleared) Team evaluation
+  const clearedStore = configureTeamLedgerSlot(multiSeatStore, {
+    slotId: 'team:seat2@sorrelcraft.tech',
+    capCleared: true,
+    todayKey: '2026-12-19',
+    nowMs: tSeat2Start
+  }).store;
+  const evalClearedSeat2 = evaluateStoredAccountQuota(qStore.accounts['seat2@sorrelcraft.tech'], {
+    ledgerStore: clearedStore,
+    nowMs: tSeat2Start + 86400 * 1000
+  });
+  assert.equal(evalClearedSeat2.summaryText, '7d 已用 $12.50 · 6d');
+  assert.equal(evalClearedSeat2.detailText, '仅计已用 · 6d 后重置');
+
+  // Legacy domain-slot fallback when per-email slot hasn't been migrated yet
+  const evalLegacyFallback = evaluateStoredAccountQuota(qStore.accounts['admin@sorrelcraft.tech'], {
+    ledgerStore: legacyStore,
+    nowMs: tCreate + 86400 * 1000
+  });
+  assert.equal(evalLegacyFallback.teamEval.weightedSpentUSD, 120);
+  assert.equal(evalLegacyFallback.summaryText, '7d 85% · 剩 $680 · 6d');
+
+  // 7) 24-account cap keeps newest observedAt & removeAccountQuotaEntry
+  const bulkAccounts = {};
+  for (let i = 1; i <= 26; i++) {
+    const em = `user${i}@example.com`;
+    bulkAccounts[em] = {
+      email: em,
+      domain: 'example.com',
+      kind: 'team',
+      tierId: 'ws-gemini-teams-standard-tier',
+      tierName: 'Gemini Team',
+      teamSlotId: `team:${em}`,
+      observedAt: i * 1000,
+      groups: []
+    };
+  }
+  const capped = normalizeAccountQuotaStore({ version: 1, accounts: bulkAccounts });
+  assert.equal(Object.keys(capped.accounts).length, 24);
+  assert.equal(capped.accounts['user1@example.com'], undefined, 'Oldest account must be evicted');
+  assert.equal(capped.accounts['user2@example.com'], undefined, '2nd oldest account must be evicted');
+  assert.ok(capped.accounts['user26@example.com'], 'Newest account must be kept');
+
+  const remRes = removeAccountQuotaEntry(qStore, '  HNSNWQ@GMAIL.COM ');
+  assert.equal(remRes.mutated, true);
+  assert.equal(remRes.removedRecord?.email, 'hnsnwq@gmail.com');
+  assert.equal(remRes.store.accounts['hnsnwq@gmail.com'], undefined);
+  const remMissing = removeAccountQuotaEntry(remRes.store, 'hnsnwq@gmail.com');
+  assert.equal(remMissing.mutated, false);
+  assert.equal(remMissing.removedRecord, null);
+});

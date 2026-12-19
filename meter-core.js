@@ -606,6 +606,21 @@
     return cleaned.slice(0, 120);
   }
 
+  function sanitizeAccountEmail(rawEmail) {
+    const raw = String(rawEmail || '').trim().toLowerCase();
+    if (!raw || raw.length > 160 || /\s/.test(raw)) return '';
+    const firstAt = raw.indexOf('@');
+    if (firstAt <= 0 || firstAt !== raw.lastIndexOf('@')) return '';
+    const localPart = raw.slice(0, firstAt);
+    const domPart = raw.slice(firstAt + 1);
+    if (localPart.length < 1 || localPart.length > 64) return '';
+    if (!/^[a-z0-9._+-]+$/.test(localPart)) return '';
+    if (localPart.startsWith('.') || localPart.endsWith('.')) return '';
+    const cleanDom = sanitizeAccountDomain(domPart);
+    if (!cleanDom || cleanDom !== domPart) return '';
+    return `${localPart}@${cleanDom}`;
+  }
+
   function fnv1aHex(str) {
     let h = 0x811c9dc5;
     for (let i = 0; i < str.length; i++) {
@@ -615,8 +630,9 @@
     return h.toString(16).padStart(8, '0');
   }
 
-  function buildTeamSlotId(domain) {
-    const clean = sanitizeAccountDomain(domain);
+  function buildTeamSlotId(emailOrDomain) {
+    const email = sanitizeAccountEmail(emailOrDomain);
+    const clean = email || sanitizeAccountDomain(emailOrDomain);
     if (!clean) return '';
     const candidate = `team:${clean}`;
     if (candidate.length <= 48) return candidate;
@@ -648,21 +664,26 @@
       /draws from your quota|managed by your administrator|contact your administrator|shared quota|prepaid credits/i.test(String(g?.description || ''))
     );
     const isManagedTier = /\b(?:teams?|enterprise|workspace|business)\b|ws-gemini-teams/i.test(tierProbe);
-    const domain = sanitizeAccountDomain(options.accountDomain || '');
+    const email = sanitizeAccountEmail(options.accountEmail || '');
+    const domain = sanitizeAccountDomain(email || options.accountDomain || '');
     const isCustomDomain = Boolean(domain && domain !== 'gmail.com' && domain !== 'googlemail.com');
     if (!isManagedTier && !hasManagedGroupCopy && !(isCustomDomain && rawGroups.length > 0)) {
       return { active: false };
     }
     const isPremium = /premium/i.test(tierProbe);
     const defaultCapUSD = 600;
-    const slotId = buildTeamSlotId(domain);
+    const slotId = buildTeamSlotId(email || domain);
+    const legacyDomainSlotId = (email && domain) ? buildTeamSlotId(domain) : '';
     const identityPending = !slotId;
     return {
       active: true,
       identityPending,
       slotId,
+      legacyDomainSlotId,
+      email,
       domain,
       displayDomain: domain || tierName || 'Team',
+      displayIdentity: email || domain || tierName || 'Team',
       tierId,
       tierName: tierName || (isPremium ? 'Gemini Team Premium' : 'Gemini Team'),
       isPremium,
@@ -828,9 +849,15 @@
         : 20;
       const carbonWeight = Number(v.carbonWeight) === 3 ? 3 : 1;
       const lastExhaustion = normalizeExhaustionSnapshot(v.lastExhaustion);
+      const accountEmail = sanitizeAccountEmail(v.accountEmail || '');
+      const accountDomain = sanitizeAccountDomain(v.accountDomain || accountEmail || '');
+      const tierName = v.tierName != null ? String(v.tierName).trim().slice(0, 80) : '';
       const teamSlot = {
         kind: 'team',
         ledgerVersion: LEDGER_SCHEMA_VERSION,
+        ...(accountEmail ? { accountEmail } : {}),
+        ...(accountDomain ? { accountDomain } : {}),
+        ...(tierName ? { tierName } : {}),
         ...(hasCap ? { weeklyCapUSD: Number(Number(v.weeklyCapUSD).toFixed(2)) } : {}),
         ...(capCleared ? { capCleared: true } : {}),
         warnRemainingPct: warnPct,
@@ -1089,6 +1116,13 @@
       entry.hidden = Boolean(options.hidden);
     }
 
+    const optEmail = sanitizeAccountEmail(options.accountEmail || '');
+    const optDomain = sanitizeAccountDomain(options.accountDomain || optEmail || '');
+    const optTierName = options.tierName != null ? String(options.tierName).trim().slice(0, 80) : '';
+    if (optEmail) entry.accountEmail = optEmail;
+    if (optDomain) entry.accountDomain = optDomain;
+    if (optTierName) entry.tierName = optTierName;
+
     if (options.resetCycle === true) {
       if (options.turnsReady !== true) {
         return { store, mutated: false, deferred: true };
@@ -1172,9 +1206,61 @@
     return { store, mutated: true };
   }
 
+  function migrateLegacyTeamDomainSlot(rawStore, teamProfile) {
+    const store = normalizeApiKeyLedgerStore(rawStore);
+    if (!teamProfile || !teamProfile.active) {
+      return { store, mutated: false };
+    }
+    const email = sanitizeAccountEmail(teamProfile.email || teamProfile.accountEmail || '');
+    const domain = sanitizeAccountDomain(teamProfile.domain || teamProfile.accountDomain || email || '');
+    const slotId = String(teamProfile.slotId || (email ? buildTeamSlotId(email) : '')).slice(0, 48);
+    const legacyDomainSlotId = String(
+      teamProfile.legacyDomainSlotId || ((email && domain) ? buildTeamSlotId(domain) : '')
+    ).slice(0, 48);
+    const tierName = teamProfile.tierName != null ? String(teamProfile.tierName).trim().slice(0, 80) : '';
+
+    if (email && slotId && legacyDomainSlotId && slotId !== legacyDomainSlotId) {
+      const currentSlot = store.slots[slotId];
+      const legacySlot = store.slots[legacyDomainSlotId];
+      if (!currentSlot && legacySlot && legacySlot.kind === 'team') {
+        store.slots[slotId] = {
+          ...legacySlot,
+          accountEmail: email,
+          ...(domain ? { accountDomain: domain } : {}),
+          ...(tierName ? { tierName } : {})
+        };
+        delete store.slots[legacyDomainSlotId];
+        if (store.lastActiveMode === legacyDomainSlotId) {
+          store.lastActiveMode = slotId;
+        }
+        return { store, mutated: true };
+      }
+      if (currentSlot && currentSlot.kind === 'team') {
+        let stamped = false;
+        if (currentSlot.accountEmail !== email) {
+          currentSlot.accountEmail = email;
+          stamped = true;
+        }
+        if (domain && currentSlot.accountDomain !== domain) {
+          currentSlot.accountDomain = domain;
+          stamped = true;
+        }
+        if (tierName && currentSlot.tierName !== tierName) {
+          currentSlot.tierName = tierName;
+          stamped = true;
+        }
+        if (stamped) return { store, mutated: true };
+      }
+    }
+    return { store, mutated: false };
+  }
+
   function reconcileTeamLedgerSlot(store, teamProfile, context = {}) {
     const slotId = String(teamProfile?.slotId || '').slice(0, 48);
     if (!isTeamSlotId(slotId)) return { store, mutated: false };
+
+    const mig = migrateLegacyTeamDomainSlot(store, teamProfile);
+    store = mig.store;
 
     const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(context.todayKey || '')) ? String(context.todayKey) : getLocalTodayKey();
     const rollingMinDate = shiftLocalYmd(todayKey, -6) || todayKey;
@@ -1185,8 +1271,12 @@
     const liveTurns = Array.isArray(context.liveTurns) ? context.liveTurns : [];
     const configs = context.cascadeModelConfigs;
 
+    const tpEmail = sanitizeAccountEmail(teamProfile?.email || teamProfile?.accountEmail || '');
+    const tpDomain = sanitizeAccountDomain(teamProfile?.domain || teamProfile?.accountDomain || tpEmail || '');
+    const tpTierName = teamProfile?.tierName != null ? String(teamProfile.tierName).trim().slice(0, 80) : '';
+
     let entry = store.slots[slotId];
-    let mutated = false;
+    let mutated = mig.mutated;
 
     const getEffectiveMinDate = ent =>
       (ent?.cycleResetDate && ent.cycleResetDate > rollingMinDate) ? ent.cycleResetDate : rollingMinDate;
@@ -1298,6 +1388,9 @@
       entry = {
         kind: 'team',
         ledgerVersion: LEDGER_SCHEMA_VERSION,
+        ...(tpEmail ? { accountEmail: tpEmail } : {}),
+        ...(tpDomain ? { accountDomain: tpDomain } : {}),
+        ...(tpTierName ? { tierName: tpTierName } : {}),
         warnRemainingPct: 20,
         carbonWeight: 1,
         slotCreatedAt: nowMs,
@@ -1331,6 +1424,18 @@
 
     if (!entry.baselineTurnKeys || typeof entry.baselineTurnKeys !== 'object') entry.baselineTurnKeys = {};
     if (!entry.billedTurns || typeof entry.billedTurns !== 'object') entry.billedTurns = {};
+    if (tpEmail && entry.accountEmail !== tpEmail) {
+      entry.accountEmail = tpEmail;
+      mutated = true;
+    }
+    if (tpDomain && entry.accountDomain !== tpDomain) {
+      entry.accountDomain = tpDomain;
+      mutated = true;
+    }
+    if (tpTierName && entry.tierName !== tpTierName) {
+      entry.tierName = tpTierName;
+      mutated = true;
+    }
     if (!entry.slotCreatedAt && !entry.cycleResetAt) {
       entry.slotCreatedAt = Number(entry.lastSwitchCutoffAt) || nowMs;
       mutated = true;
@@ -1958,6 +2063,402 @@
       countdownCompact,
       countdownSpaced,
       lastExhaustion
+    };
+  }
+
+  function normalizeAccountQuotaStore(rawObj) {
+    const out = { version: 1, accounts: {} };
+    if (!rawObj || typeof rawObj !== 'object') return out;
+    const rawAccounts = (rawObj.accounts && typeof rawObj.accounts === 'object') ? rawObj.accounts : null;
+    if (!rawAccounts) return out;
+
+    const byEmail = new Map();
+    for (const [k, rawRec] of Object.entries(rawAccounts)) {
+      if (!rawRec || typeof rawRec !== 'object') continue;
+      const email = sanitizeAccountEmail(rawRec.email || k);
+      if (!email) continue;
+      const kind = rawRec.kind === 'team' ? 'team' : (rawRec.kind === 'personal' ? 'personal' : '');
+      if (!kind) continue;
+      const domain = sanitizeAccountDomain(rawRec.domain || email);
+      const tierId = typeof rawRec.tierId === 'string' ? rawRec.tierId.trim().slice(0, 80) : '';
+      const tierName = typeof rawRec.tierName === 'string' ? rawRec.tierName.trim().slice(0, 80) : '';
+      const teamSlotId = kind === 'team'
+        ? (isTeamSlotId(rawRec.teamSlotId) ? String(rawRec.teamSlotId).slice(0, 48) : buildTeamSlotId(email || domain))
+        : '';
+      const observedAt = Number.isFinite(Number(rawRec.observedAt)) && Number(rawRec.observedAt) > 0
+        ? Math.round(Number(rawRec.observedAt))
+        : 0;
+
+      const groups = [];
+      if (kind === 'personal' && Array.isArray(rawRec.groups)) {
+        for (let gi = 0; gi < rawRec.groups.length && groups.length < 6; gi++) {
+          const rg = rawRec.groups[gi];
+          if (!rg || typeof rg !== 'object' || !Array.isArray(rg.buckets)) continue;
+          const buckets = [];
+          for (let bi = 0; bi < rg.buckets.length && buckets.length < 12; bi++) {
+            const rb = rg.buckets[bi];
+            if (!rb || typeof rb !== 'object') continue;
+            const frac = extractBucketRemainingFraction(rb);
+            if (frac === null) continue;
+            const win = normalizeQuotaWindowKind(
+              rb.windowCode || rb.shortLabel || rb.window || '',
+              rb.displayName || rb.fullLabel || ''
+            );
+            const windowCode = (typeof rb.windowCode === 'string' && rb.windowCode.trim())
+              ? rb.windowCode.trim().slice(0, 16)
+              : win.code;
+            const shortLabel = (typeof rb.shortLabel === 'string' && rb.shortLabel.trim())
+              ? rb.shortLabel.trim().slice(0, 16)
+              : win.shortLabel;
+            const fullLabel = (typeof rb.fullLabel === 'string' && rb.fullLabel.trim())
+              ? rb.fullLabel.trim().slice(0, 48)
+              : win.fullLabel;
+            const sortOrder = Number.isFinite(Number(rb.sortOrder)) ? Number(rb.sortOrder) : win.sortOrder;
+            const resetTimeIso = parseProtoTimestampIso(rb.resetTimeIso || rb.resetTime || '');
+            buckets.push({
+              bucketId: String(rb.bucketId || `${gi}-${bi}`).slice(0, 80),
+              displayName: String(rb.displayName || fullLabel || '').trim().slice(0, 80),
+              windowCode,
+              shortLabel,
+              fullLabel,
+              sortOrder,
+              remainingFraction: Number(frac.toFixed(6)),
+              resetTimeIso
+            });
+          }
+          if (buckets.length === 0) continue;
+          const displayName = String(rg.displayName || buckets[0]?.displayName || `模型池 ${gi + 1}`).trim().slice(0, 80);
+          const poolKey = (typeof rg.poolKey === 'string' && rg.poolKey.trim())
+            ? rg.poolKey.trim().slice(0, 64)
+            : getModelPoolKey(displayName);
+          groups.push({ displayName, poolKey, buckets });
+        }
+      }
+
+      const normRec = {
+        email,
+        domain,
+        kind,
+        tierId,
+        tierName,
+        teamSlotId,
+        observedAt,
+        groups
+      };
+      const prev = byEmail.get(email);
+      if (!prev || normRec.observedAt >= prev.observedAt) {
+        byEmail.set(email, normRec);
+      }
+    }
+
+    const sorted = Array.from(byEmail.values())
+      .sort((a, b) => b.observedAt - a.observedAt)
+      .slice(0, 24);
+    for (const rec of sorted) {
+      out.accounts[rec.email] = rec;
+    }
+    return out;
+  }
+
+  function upsertAccountQuotaSnapshot(rawStore, options = {}) {
+    const store = normalizeAccountQuotaStore(rawStore);
+    if (options.stale === true || options.apiKeyStatus?.active || options.apiKeyStatus?.statusUnknown) {
+      return { store, mutated: false };
+    }
+    const email = sanitizeAccountEmail(options.accountEmail || '');
+    if (!email) {
+      return { store, mutated: false };
+    }
+    const nowMs = Number.isFinite(Number(options.nowMs)) && Number(options.nowMs) > 0
+      ? Math.round(Number(options.nowMs))
+      : Date.now();
+    const normQuota = normalizeQuotaSummary(options.quotaSummary, {
+      cascadeModelConfigs: options.cascadeModelConfigs,
+      nowMs
+    });
+
+    let nextRecord = null;
+    if (normQuota.hasQuota) {
+      const domain = sanitizeAccountDomain(email || options.accountDomain || '');
+      const tierId = String(options.userTier?.id || '').trim().slice(0, 80);
+      const tierName = String(options.userTier?.name || '').trim().slice(0, 80);
+      const groups = normQuota.groups.slice(0, 6).map(g => ({
+        displayName: String(g.displayName || '').trim().slice(0, 80),
+        poolKey: String(g.poolKey || '').trim().slice(0, 64),
+        buckets: (g.buckets || []).slice(0, 12).map(b => ({
+          bucketId: String(b.bucketId || '').slice(0, 80),
+          displayName: String(b.displayName || '').trim().slice(0, 80),
+          windowCode: String(b.windowCode || '').slice(0, 16),
+          shortLabel: String(b.shortLabel || '').slice(0, 16),
+          fullLabel: String(b.fullLabel || '').slice(0, 48),
+          sortOrder: Number.isFinite(Number(b.sortOrder)) ? Number(b.sortOrder) : 3,
+          remainingFraction: Number(Math.max(0, Math.min(1, Number(b.remainingFraction) || 0)).toFixed(6)),
+          resetTimeIso: String(b.resetTimeIso || '')
+        }))
+      }));
+      nextRecord = {
+        email,
+        domain,
+        kind: 'personal',
+        tierId,
+        tierName,
+        teamSlotId: '',
+        observedAt: nowMs,
+        groups
+      };
+    } else {
+      const tp = options.teamProfile || resolveManagedTeamProfile({
+        apiKeyStatus: { active: false },
+        quotaSummary: options.quotaSummary,
+        userTier: options.userTier,
+        accountEmail: email,
+        accountDomain: options.accountDomain,
+        cascadeModelConfigs: options.cascadeModelConfigs,
+        nowMs
+      });
+      if (!tp || !tp.active) {
+        return { store, mutated: false };
+      }
+      const domain = sanitizeAccountDomain(email || tp.domain || options.accountDomain || '');
+      const tierId = String(tp.tierId || options.userTier?.id || '').trim().slice(0, 80);
+      const tierName = String(tp.tierName || options.userTier?.name || '').trim().slice(0, 80);
+      const teamSlotId = isTeamSlotId(tp.slotId) ? String(tp.slotId).slice(0, 48) : buildTeamSlotId(email);
+      nextRecord = {
+        email,
+        domain,
+        kind: 'team',
+        tierId,
+        tierName,
+        teamSlotId,
+        observedAt: nowMs,
+        groups: []
+      };
+    }
+
+    const prev = store.accounts[email];
+    const unchanged = Boolean(prev && JSON.stringify(prev) === JSON.stringify(nextRecord));
+    if (unchanged) {
+      return { store, mutated: false };
+    }
+    store.accounts[email] = nextRecord;
+    const finalStore = Object.keys(store.accounts).length > 24 ? normalizeAccountQuotaStore(store) : store;
+    return { store: finalStore, mutated: true };
+  }
+
+  function removeAccountQuotaEntry(rawStore, email) {
+    const store = normalizeAccountQuotaStore(rawStore);
+    const clean = sanitizeAccountEmail(email || '');
+    if (!clean || !Object.prototype.hasOwnProperty.call(store.accounts, clean)) {
+      return { store, mutated: false, removedRecord: null };
+    }
+    const removedRecord = store.accounts[clean];
+    delete store.accounts[clean];
+    return { store, mutated: true, removedRecord };
+  }
+
+  function evaluateStoredAccountQuota(record, options = {}) {
+    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+    if (!record || typeof record !== 'object') {
+      return {
+        kind: 'unknown',
+        hasQuota: false,
+        tone: 'normal',
+        remainingPct: null,
+        remainingFraction: null,
+        groups: [],
+        activeGroup: null,
+        bottleneck: null,
+        summaryText: '',
+        detailText: ''
+      };
+    }
+
+    if (record.kind === 'team') {
+      const slots = (options.ledgerStore && typeof options.ledgerStore === 'object' && options.ledgerStore.slots && typeof options.ledgerStore.slots === 'object')
+        ? options.ledgerStore.slots
+        : null;
+      const cleanEmail = sanitizeAccountEmail(record.email || '');
+      const cleanDomain = sanitizeAccountDomain(record.domain || cleanEmail || '');
+      const emailSlotId = cleanEmail ? buildTeamSlotId(cleanEmail) : '';
+      const domainSlotId = cleanDomain ? buildTeamSlotId(cleanDomain) : '';
+      const teamSlotId = isTeamSlotId(record.teamSlotId) ? String(record.teamSlotId).slice(0, 48) : (emailSlotId || domainSlotId);
+      const slotEntry = slots
+        ? (slots[teamSlotId] || (emailSlotId ? slots[emailSlotId] : null) || (domainSlotId ? slots[domainSlotId] : null) || null)
+        : null;
+
+      const evalTeam = evaluateTeamQuotaPool(slotEntry, {
+        active: true,
+        slotId: teamSlotId,
+        domain: cleanDomain || record.domain || '',
+        tierName: record.tierName || '',
+        defaultCapUSD: 600
+      }, nowMs);
+
+      let summaryText = '';
+      let detailText = '';
+      if (evalTeam.configured && evalTeam.capUSD != null) {
+        const remAbs = Math.abs(evalTeam.remainingUSD);
+        const remFmt = remAbs >= 100 ? remAbs.toFixed(0) : remAbs.toFixed(2);
+        const remStr = (evalTeam.remainingUSD < 0 ? '-$' : '$') + remFmt;
+        summaryText = `7d ${evalTeam.remainingPct}% · 剩 ${remStr}${evalTeam.countdownCompact ? ` · ${evalTeam.countdownCompact}` : ''}`;
+        detailText = `周基准池 $${evalTeam.capUSD.toFixed(0)}${evalTeam.countdownSpaced ? ` · ${evalTeam.countdownSpaced} 后重置` : ''}${evalTeam.resetTimeZh ? ` (${evalTeam.resetTimeZh})` : ''}`;
+      } else {
+        summaryText = `7d 已用 $${evalTeam.rawSpentUSD.toFixed(2)}${evalTeam.countdownCompact ? ` · ${evalTeam.countdownCompact}` : ''}`;
+        detailText = `仅计已用${evalTeam.countdownSpaced ? ` · ${evalTeam.countdownSpaced} 后重置` : ''}`;
+      }
+
+      return {
+        kind: 'team',
+        hasQuota: true,
+        tone: evalTeam.tone || 'normal',
+        remainingPct: evalTeam.remainingPct,
+        remainingFraction: evalTeam.remainingFraction,
+        summaryText,
+        detailText,
+        teamEval: evalTeam
+      };
+    }
+
+    if (record.kind === 'personal') {
+      const rawGroups = Array.isArray(record.groups) ? record.groups : [];
+      const groups = [];
+      for (let gi = 0; gi < rawGroups.length; gi++) {
+        const rg = rawGroups[gi];
+        if (!rg || typeof rg !== 'object' || !Array.isArray(rg.buckets)) continue;
+        const buckets = [];
+        for (let bi = 0; bi < rg.buckets.length; bi++) {
+          const b = rg.buckets[bi];
+          if (!b || typeof b !== 'object') continue;
+          const win = normalizeQuotaWindowKind(
+            b.windowCode || b.shortLabel || b.window || '',
+            b.displayName || b.fullLabel || ''
+          );
+          const windowCode = (typeof b.windowCode === 'string' && b.windowCode.trim()) ? b.windowCode.trim() : win.code;
+          const shortLabel = (typeof b.shortLabel === 'string' && b.shortLabel.trim()) ? b.shortLabel.trim() : win.shortLabel;
+          const fullLabel = (typeof b.fullLabel === 'string' && b.fullLabel.trim()) ? b.fullLabel.trim() : win.fullLabel;
+          const sortOrder = Number.isFinite(Number(b.sortOrder)) ? Number(b.sortOrder) : win.sortOrder;
+
+          const resetMs = b.resetTimeIso ? Date.parse(b.resetTimeIso) : NaN;
+          if (Number.isFinite(resetMs) && nowMs >= resetMs) {
+            buckets.push({
+              bucketId: String(b.bucketId || `${gi}-${bi}`),
+              displayName: String(b.displayName || fullLabel || ''),
+              windowCode,
+              shortLabel,
+              fullLabel,
+              sortOrder,
+              remainingFraction: 1,
+              remainingPct: 100,
+              recovered: true,
+              tone: 'normal',
+              countdownCompact: '',
+              countdownSpaced: '',
+              resetTimeIso: '',
+              resetTimeZh: ''
+            });
+          } else {
+            const frac = Math.max(0, Math.min(1, Number(b.remainingFraction) || 0));
+            const pct = Math.round(frac * 100);
+            const tone = (pct <= 5 || frac === 0) ? 'danger' : (pct <= 20 ? 'warn' : 'normal');
+            const cd = formatCountdownCompact(b.resetTimeIso, nowMs);
+            const resetTimeZh = cd.resetAtIso ? formatResetTimeZh(cd.resetAtIso) : '';
+            buckets.push({
+              bucketId: String(b.bucketId || `${gi}-${bi}`),
+              displayName: String(b.displayName || fullLabel || ''),
+              windowCode,
+              shortLabel,
+              fullLabel,
+              sortOrder,
+              remainingFraction: frac,
+              remainingPct: pct,
+              recovered: false,
+              tone,
+              countdownCompact: cd.compact,
+              countdownSpaced: cd.spaced,
+              resetTimeIso: cd.resetAtIso,
+              resetTimeZh
+            });
+          }
+        }
+        if (buckets.length === 0) continue;
+        buckets.sort((a, b) => a.sortOrder - b.sortOrder || a.remainingFraction - b.remainingFraction);
+        let bottleneck = buckets[0];
+        for (const b of buckets) {
+          if (
+            b.remainingFraction < bottleneck.remainingFraction - 1e-6 ||
+            (Math.abs(b.remainingFraction - bottleneck.remainingFraction) <= 1e-6 && b.sortOrder < bottleneck.sortOrder)
+          ) {
+            bottleneck = b;
+          }
+        }
+        const displayName = String(rg.displayName || buckets[0]?.displayName || `模型池 ${gi + 1}`).trim();
+        const poolKey = (typeof rg.poolKey === 'string' && rg.poolKey.trim()) ? rg.poolKey.trim() : getModelPoolKey(displayName);
+        groups.push({ displayName, poolKey, buckets, bottleneck });
+      }
+
+      const activeGroup = groups.find(g =>
+        (/\bgemini\b/i.test(g.displayName) && !/\b(?:claude|gpt)\b/i.test(g.displayName)) ||
+        String(g.poolKey || '').startsWith('gemini-')
+      ) || groups.slice().sort((a, b) => a.bottleneck.remainingFraction - b.bottleneck.remainingFraction)[0] || null;
+
+      const b5h = activeGroup?.buckets.find(b => b.windowCode === '5h') || null;
+      const b7d = activeGroup?.buckets.find(b => b.windowCode === '7d') || null;
+      const bottleneck = activeGroup?.bottleneck || null;
+
+      const fmtBucket = (b, fallbackLbl) => {
+        const lbl = fallbackLbl || b.shortLabel || b.windowCode || b.displayName || '配额';
+        if (b.recovered) return `${lbl} 100% (已回满)`;
+        if (b.remainingPct < 100 && b.countdownCompact) return `${lbl} ${b.remainingPct}% (${b.countdownCompact})`;
+        if (b.countdownCompact && b.remainingPct <= 20) return `${lbl} ${b.remainingPct}% (${b.countdownCompact})`;
+        return `${lbl} ${b.remainingPct}%`;
+      };
+
+      const summaryParts = [
+        b5h ? fmtBucket(b5h, '5h') : '',
+        b7d ? fmtBucket(b7d, '7d') : ''
+      ].filter(Boolean);
+      const summaryText = summaryParts.length > 0
+        ? summaryParts.join(' · ')
+        : (bottleneck ? fmtBucket(bottleneck, bottleneck.shortLabel || bottleneck.windowCode || '') : '');
+
+      const detailParts = [];
+      if (activeGroup && Array.isArray(activeGroup.buckets)) {
+        for (const b of activeGroup.buckets) {
+          const lbl = b.shortLabel || b.windowCode || b.fullLabel || b.displayName || '配额';
+          if (b.recovered) {
+            detailParts.push(`${lbl} 已过重置点自动回满`);
+          } else if (b.resetTimeZh) {
+            detailParts.push(`${lbl} ${b.resetTimeZh} 重置`);
+          }
+        }
+      }
+      const detailText = detailParts.join(' · ');
+
+      return {
+        kind: 'personal',
+        hasQuota: groups.length > 0,
+        tone: bottleneck?.tone || 'normal',
+        remainingPct: bottleneck?.remainingPct ?? 100,
+        remainingFraction: bottleneck?.remainingFraction ?? 1,
+        groups,
+        activeGroup,
+        bottleneck,
+        summaryText,
+        detailText
+      };
+    }
+
+    return {
+      kind: 'unknown',
+      hasQuota: false,
+      tone: 'normal',
+      remainingPct: null,
+      remainingFraction: null,
+      groups: [],
+      activeGroup: null,
+      bottleneck: null,
+      summaryText: '',
+      detailText: ''
     };
   }
 
@@ -3228,6 +3729,7 @@
     isGeminiApiKeyModel,
     classifyGeminiPoolBucket,
     sanitizeAccountDomain,
+    sanitizeAccountEmail,
     buildTeamSlotId,
     isTeamSlotId,
     resolveManagedTeamProfile,
@@ -3237,12 +3739,17 @@
     normalizeApiKeyLedgerStore,
     anchorApiKeyLedgerSlot,
     configureTeamLedgerSlot,
+    migrateLegacyTeamDomainSlot,
     recordTeamExhaustionInStore,
     reconcileApiKeyLedgerStore,
     computeGeminiActualCostSinceDate,
     computeStandardCostSinceDate,
     evaluateApiKeyBalance,
     evaluateTeamQuotaPool,
+    normalizeAccountQuotaStore,
+    upsertAccountQuotaSnapshot,
+    removeAccountQuotaEntry,
+    evaluateStoredAccountQuota,
     getLvlForRange,
     getDailyReferenceCost,
     calculateIntervalCost,

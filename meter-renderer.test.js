@@ -2177,6 +2177,7 @@ test('v3.4.0: restrained channel switcher hides when unsupported, supports clipb
     getQuotaStatus: async () => ({
       ok: true,
       json: JSON.stringify({ apiKeyStatus: hostKeyStatus, quotaSummary: hostKeyStatus.active ? null : sampleQuota, userTier: { name: 'Google AI Ultra' } }),
+      accountQuotas: { version: 1, accounts: {} },
       ledgerStore: { lastActiveMode: currentRunningSlot.active ? 'apikey:' + currentRunningSlot.slotId : 'subscription', slots: currentLedgerSlots },
       runningSlot: currentRunningSlot,
       vault: { encryptionAvailable: true, selectedVaultId: storedItems[0]?.id || '', items: storedItems }
@@ -2227,10 +2228,11 @@ test('v3.4.0: restrained channel switcher hides when unsupported, supports clipb
     relaunchApp: async () => { relaunchCount++; }
   };
 
-  // 1) Unsupported host -> channel switcher stays completely hidden
+  // 1) Unsupported host -> '+ 添加 Key' stays hidden while account overview still renders cleanly
   await api.syncQuotaStatusForTest(true);
   await h.flush();
-  assert.equal(h.elements.get('quota-channel-sec').hidden, true);
+  assert.equal(h.elements.get('quota-channel-sec').hidden, false);
+  assert.equal(h.elements.get('kv-toggle-add-btn').hidden, true);
   assert.equal(h.elements.get('ak-restart-banner').hidden, true);
   assert.equal(h.elements.get('quota-pending-dot').hidden, true);
 
@@ -2242,12 +2244,13 @@ test('v3.4.0: restrained channel switcher hides when unsupported, supports clipb
   });
   assert.equal(h.elements.get('panel-open-quota-btn').hidden, false);
 
-  // 3) Supported local host -> channel switcher appears cleanly inside #panel-quota
+  // 3) Supported local host -> channel switcher & account overview appear cleanly inside #panel-quota
   hostKeyStatus = { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' };
   await api.syncQuotaStatusForTest(true);
   await h.flush();
   assert.equal(h.elements.get('quota-channel-sec').hidden, false);
-  assert.equal(h.elements.get('kv-list').children.length, 0, 'Subscription mode with 0 keys shows only clean header + add button');
+  assert.equal(h.elements.get('kv-toggle-add-btn').hidden, false);
+  assert.equal(h.elements.get('kv-list').children.length, 1, 'Subscription mode with 0 keys shows active account overview row');
 
   // Open panel & add form -> fill via user-gesture navigator.clipboard -> save & activate -> restart banner + pending dot appear (NO auto-relaunch!)
   h.elements.get('badge-quota').click();
@@ -2266,7 +2269,7 @@ test('v3.4.0: restrained channel switcher hides when unsupported, supports clipb
   assert.equal(h.elements.get('kv-input-key').value, '', 'Raw key input must be cleared immediately after save');
   assert.equal(h.elements.get('ak-restart-banner').hidden, false);
   assert.equal(h.elements.get('quota-pending-dot').hidden, false);
-  assert.equal(h.elements.get('kv-list').children.length, 2, 'Subscription row + 1 saved vault key row');
+  assert.equal(h.elements.get('kv-list').children.length, 3, 'Account overview row + divider + 1 saved vault key row');
 
   // 4) Regression [P1-1] & [P1-3]: Active Key A with recorded summaryOnly spend ($12.50 -> $62.50 left) keeps showing Key A ($62.50) even after queuing switch to Subscription!
   currentRunningSlot = { active: true, slotId: '53:8g', savedKeyLength: 53, savedKeySuffix: '8g', displayMask: '•••8g' };
@@ -2278,22 +2281,22 @@ test('v3.4.0: restrained channel switcher hides when unsupported, supports clipb
   await h.flush();
   assert.equal(h.elements.get('quota-amount').textContent, '$62.50', 'IPC summaryOnly spend must be preserved, not recomputed to $0');
 
-  const subRowOps = h.elements.get('kv-list').children[0].children[1];
+  const subRowOps = h.elements.get('kv-list').children[0].children[0].children[1];
   const subBtn = subRowOps.children[0];
   assert.equal(subBtn.textContent, '切回订阅');
   subBtn.click();
   await h.flush();
   assert.equal(calls.some(c => c.op === 'sub'), true);
   assert.equal(h.elements.get('quota-amount').textContent, '$62.50', 'Pending switch back to subscription must keep showing running Key A balance until restart');
-  assert.equal(h.elements.get('kv-list').children.length, 2, 'Switching back to subscription must preserve saved vault key');
+  assert.equal(h.elements.get('kv-list').children.length, 3, 'Switching back to subscription must preserve saved vault key');
 
   // 2-step delete confirmation on vault key row: 1st click arms '删?', 2nd click removes
-  const keyRowOps = h.elements.get('kv-list').children[1].children[1];
+  const keyRowOps = h.elements.get('kv-list').children[2].children[1];
   const delBtn1 = keyRowOps.children[keyRowOps.children.length - 1];
   assert.equal(delBtn1.textContent, '×');
   delBtn1.click();
   assert.equal(calls.some(c => c.op === 'remove'), false, 'First click must only arm delete confirm');
-  const keyRowOps2 = h.elements.get('kv-list').children[1].children[1];
+  const keyRowOps2 = h.elements.get('kv-list').children[2].children[1];
   const delBtn2 = keyRowOps2.children[keyRowOps2.children.length - 1];
   assert.equal(delBtn2.textContent, '删?');
   delBtn2.click();
@@ -2365,6 +2368,7 @@ test('v3.5.0: Managed Team quota capsule (7d ~pct% / 7d $spent), Carbon 1x/3x to
       ok: true,
       teamLedgerSupported: true,
       json: JSON.stringify(teamQuotaPayload),
+      accountQuotas: { version: 1, accounts: {} },
       runningSlot: { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' },
       ledgerStore: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': teamSlot } },
       vault: { items: [], selectedVaultId: '', encryptionAvailable: true }
@@ -2563,6 +2567,7 @@ test('v3.5.0: Managed Team quota capsule (7d ~pct% / 7d $spent), Carbon 1x/3x to
       ok: true,
       teamLedgerSupported: true,
       json: JSON.stringify(teamQuotaPayload),
+      accountQuotas: { version: 1, accounts: {} },
       runningSlot: { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' },
       ledgerStore: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': brandNewTeamSlot } },
       vault: { items: [], selectedVaultId: '', encryptionAvailable: true }
@@ -3005,6 +3010,7 @@ test('v3.5.2: live CHECKPOINT reporting via report-live-turns & collectCurrentSe
       ok: true,
       teamLedgerSupported: true,
       json: JSON.stringify(teamQuotaPayload),
+      accountQuotas: { version: 1, accounts: {} },
       runningSlot: { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' },
       ledgerStore: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': teamSlot } },
       vault: { items: [], selectedVaultId: '', encryptionAvailable: true }
@@ -3042,4 +3048,405 @@ test('v3.5.2: live CHECKPOINT reporting via report-live-turns & collectCurrentSe
   assert.equal(teamLiveCalls[0].rows[0].rid, 'cp:99');
   assert.equal(hTeam.elements.get('quota-amount').textContent, '7d 79%', 'Team 7d quota capsule must immediately reflect live checkpoint deduction');
   apiTeam.dispose();
+});
+
+test('v3.6.0: cross-account quota overview renders unmasked emails across Personal Pro -> Workspace Team switch and auto-recovers 5h bucket after resetTime', async () => {
+  let fakeNow = Date.parse('2026-12-19T12:00:00Z');
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
+
+  const h = harness(session(), FakeDate);
+  const api = h.sandbox.__AGContextMeter;
+  assert.equal(api.version, '3.6.0');
+  assert.match(source, /#panel-quota\{width:372px\}/);
+  assert.match(source, /<span class="kv-title">账号与通道余量<\/span>/);
+
+  // 1) Sign in as Personal Pro (hnsnwq@gmail.com) with 5h (35%, resets in 2h14m) and 7d (62%, resets in 3d12h)
+  const reset5hIso = new Date(fakeNow + (2 * 60 + 14) * 60000).toISOString();
+  const reset7dIso = new Date(fakeNow + (3 * 24 + 12) * 3600000).toISOString();
+  api.setQuotaStatusForTest({
+    apiKeyStatus: { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' },
+    accountEmail: 'hnsnwq@gmail.com',
+    accountDomain: 'gmail.com',
+    userTier: { id: 'google-ai-pro', name: 'Google AI Pro' },
+    quotaSummary: {
+      groups: [{
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'b-5h', window: '5h', remainingFraction: 0.35, resetTime: reset5hIso },
+          { bucketId: 'b-7d', window: '7d', remainingFraction: 0.62, resetTime: reset7dIso }
+        ]
+      }]
+    },
+    vault: { encryptionAvailable: true, items: [] }
+  });
+
+  h.elements.get('badge-quota').click();
+  assert.equal(h.elements.get('panel-quota').hidden, false);
+  assert.equal(h.elements.get('panel-quota-pill').hidden, false);
+  assert.equal(h.elements.get('panel-quota-pill').textContent, 'hnsnwq@gmail.com');
+  assert.equal(h.elements.get('quota-channel-sec').hidden, false);
+  assert.equal(h.elements.get('kv-list').children.length, 1);
+
+  // 2) Switch to Workspace Team (admin@sorrelcraft.tech) with $85 spent / $600 cap -> 86% ($515 remaining)
+  const teamSlot = {
+    kind: 'team',
+    ledgerVersion: 3,
+    accountEmail: 'admin@sorrelcraft.tech',
+    accountDomain: 'sorrelcraft.tech',
+    tierName: 'Gemini Teams Standard',
+    slotCreatedAt: fakeNow - 10 * 3600000,
+    warnRemainingPct: 20,
+    carbonWeight: 1,
+    billedTurns: { 'conv-team:r1': [85, '2026-12-19', 'gemini-4-carbon'] },
+    baselineTurnKeys: {},
+    pendingBaseline: false,
+    rawSpentUSD: 85,
+    carbonSpentUSD: 85,
+    neonSpentUSD: 0,
+    otherSpentUSD: 0,
+    weightedSpentUSD: 85,
+    spentUSD: 85,
+    billedTurnCount: 1,
+    hidden: false
+  };
+  api.setQuotaStatusForTest({
+    apiKeyStatus: { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' },
+    accountEmail: 'admin@sorrelcraft.tech',
+    accountDomain: 'sorrelcraft.tech',
+    userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+    quotaSummary: {
+      groups: [{ displayName: 'Gemini Models', description: 'Your Gemini usage draws from your quota, managed by your administrator.' }]
+    },
+    ledgerStore: {
+      lastActiveMode: 'team:admin@sorrelcraft.tech',
+      slots: { 'team:admin@sorrelcraft.tech': teamSlot }
+    },
+    vault: { encryptionAvailable: true, items: [] }
+  });
+
+  // Header pill shows full unmasked Team email
+  assert.equal(h.elements.get('panel-quota-pill').textContent, 'admin@sorrelcraft.tech');
+  assert.equal(h.elements.get('quota-view-team').hidden, false);
+
+  // #kv-list renders BOTH active admin@sorrelcraft.tech (first) and remembered hnsnwq@gmail.com (second)
+  const kvList = h.elements.get('kv-list');
+  assert.equal(kvList.children.length, 2, 'Must show active Team account + remembered Personal account');
+
+  const row0 = kvList.children[0];
+  assert.equal(row0.getAttribute('data-acct-email'), 'admin@sorrelcraft.tech');
+  assert.equal(row0.getAttribute('data-active'), 'true');
+  assert.equal(row0.children[0].children[0].children[0].textContent, 'admin@sorrelcraft.tech');
+  assert.equal(row0.children[0].children[1].children[0].textContent, '当前使用');
+  assert.match(row0.children[1].children[0].textContent, /7d 86% · 剩 \$515/);
+
+  const row1 = kvList.children[1];
+  assert.equal(row1.getAttribute('data-acct-email'), 'hnsnwq@gmail.com');
+  assert.equal(row1.getAttribute('data-active'), 'false');
+  assert.equal(row1.children[0].children[0].children[0].textContent, 'hnsnwq@gmail.com');
+  assert.match(row1.children[1].children[0].textContent, /5h 35% \(2h14m\)/);
+  assert.match(row1.children[1].children[0].textContent, /7d 62% \(3d12h\)/);
+
+  // 3) Advance wall-clock past hnsnwq@gmail.com's 5h resetTime (+2h30m) -> tick auto-recovers 5h to '100% (已回满)' while 7d stays 62%!
+  fakeNow += (2 * 60 + 30) * 60000;
+  h.tick();
+  const row1After = h.elements.get('kv-list').children[1];
+  assert.equal(row1After.getAttribute('data-acct-email'), 'hnsnwq@gmail.com');
+  assert.match(row1After.children[1].children[0].textContent, /5h 100% \(已回满\)/);
+  assert.match(row1After.children[1].children[0].textContent, /7d 62%/);
+
+  api.dispose();
+});
+
+test('v3.6.0: zero saved API Keys still renders #quota-channel-sec with legacy team:* synthesis and 2-step historical account removal', async () => {
+  let fakeNow = Date.parse('2026-12-19T13:00:00Z');
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
+
+  const h = harness(session(), FakeDate);
+  const api = h.sandbox.__AGContextMeter;
+  const removeCalls = [];
+
+  let serverAccountQuotas = {
+    version: 1,
+    accounts: {
+      'hnsnwq@gmail.com': {
+        email: 'hnsnwq@gmail.com',
+        domain: 'gmail.com',
+        kind: 'personal',
+        tierId: 'google-ai-pro',
+        tierName: 'Google AI Pro',
+        teamSlotId: '',
+        observedAt: fakeNow,
+        groups: [{
+          displayName: 'Gemini Models',
+          poolKey: 'gemini-4-carbon',
+          buckets: [{
+            bucketId: '5h',
+            displayName: '5 小时窗口',
+            windowCode: '5h',
+            shortLabel: '5h',
+            fullLabel: '5 小时窗口',
+            sortOrder: 1,
+            remainingFraction: 0.72,
+            resetTimeIso: new Date(fakeNow + 90 * 60000).toISOString()
+          }]
+        }]
+      },
+      'old@example.com': {
+        email: 'old@example.com',
+        domain: 'example.com',
+        kind: 'personal',
+        tierId: 'google-ai-pro',
+        tierName: 'Google AI Pro',
+        teamSlotId: '',
+        observedAt: fakeNow - 3600000,
+        groups: [{
+          displayName: 'Gemini Models',
+          poolKey: 'gemini-4-carbon',
+          buckets: [{
+            bucketId: '5h',
+            displayName: '5 小时窗口',
+            windowCode: '5h',
+            shortLabel: '5h',
+            fullLabel: '5 小时窗口',
+            sortOrder: 1,
+            remainingFraction: 0.25,
+            resetTimeIso: new Date(fakeNow + 45 * 60000).toISOString()
+          }]
+        }]
+      }
+    }
+  };
+  let serverLedgerStore = {
+    lastActiveMode: 'subscription',
+    slots: {
+      'team:sorrelcraft.tech': {
+        kind: 'team',
+        ledgerVersion: 3,
+        summaryOnly: true,
+        slotCreatedAt: fakeNow - 86400000,
+        warnRemainingPct: 20,
+        carbonWeight: 1,
+        rawSpentUSD: 60,
+        carbonSpentUSD: 60,
+        neonSpentUSD: 0,
+        otherSpentUSD: 0,
+        weightedSpentUSD: 60,
+        spentUSD: 60,
+        billedTurnCount: 12,
+        hidden: false
+      }
+    }
+  };
+
+  h.sandbox.window.contextMeterAPI = {
+    scan: () => new Promise(() => {}),
+    getQuotaStatus: async () => ({
+      ok: true,
+      teamLedgerSupported: true,
+      json: JSON.stringify({
+        apiKeyStatus: { active: false, hasSavedKey: false, supported: false, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' },
+        accountEmail: 'hnsnwq@gmail.com',
+        accountDomain: 'gmail.com',
+        userTier: { id: 'google-ai-pro', name: 'Google AI Pro' },
+        quotaSummary: {
+          groups: [{
+            displayName: 'Gemini Models',
+            buckets: [{ window: '5h', remainingFraction: 0.72, resetTime: new Date(fakeNow + 90 * 60000).toISOString() }]
+          }]
+        }
+      }),
+      accountQuotas: serverAccountQuotas,
+      ledgerStore: serverLedgerStore,
+      runningSlot: { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' },
+      vault: { encryptionAvailable: false, selectedVaultId: '', items: [] }
+    }),
+    listAccountQuotas: async () => ({ ok: true, accountQuotas: serverAccountQuotas, ledgerStore: serverLedgerStore }),
+    removeAccountQuota: async payload => {
+      removeCalls.push(payload);
+      if (payload.email && serverAccountQuotas.accounts[payload.email]) {
+        delete serverAccountQuotas.accounts[payload.email];
+      }
+      if (payload.teamSlotId && serverLedgerStore.slots[payload.teamSlotId]) {
+        delete serverLedgerStore.slots[payload.teamSlotId];
+      }
+      return { ok: true, accountQuotas: serverAccountQuotas, ledgerStore: serverLedgerStore };
+    }
+  };
+
+  await api.syncQuotaStatusForTest(true);
+  await h.flush();
+
+  // Even with 0 saved API keys and supported=false, #quota-channel-sec renders visible account rows while '+ 添加 Key' stays hidden
+  assert.equal(h.elements.get('quota-channel-sec').hidden, false);
+  assert.equal(h.elements.get('kv-toggle-add-btn').hidden, true);
+  const kvList = h.elements.get('kv-list');
+  assert.equal(kvList.children.length, 3, 'Active personal + remembered personal + synthesized legacy team:sorrelcraft.tech');
+
+  // Verify synthesized pre-migration team:sorrelcraft.tech row renders 7d 90% · 剩 $540
+  const teamRow = kvList.children.find(r => r.getAttribute('data-team-slot') === 'team:sorrelcraft.tech');
+  assert.ok(teamRow, 'Pre-migration team:sorrelcraft.tech must be synthesized without duplication');
+  assert.equal(teamRow.children[0].children[0].children[0].textContent, 'sorrelcraft.tech');
+  assert.match(teamRow.children[1].children[0].textContent, /7d 90% · 剩 \$540/);
+
+  // 2-step delete confirmation on inactive old@example.com: 1st click arms '删?', 2nd click calls removeAccountQuota IPC
+  const oldRow1 = kvList.children.find(r => r.getAttribute('data-acct-email') === 'old@example.com');
+  const delBtn1 = oldRow1.children[0].children[1].children[0];
+  assert.equal(delBtn1.getAttribute('data-acct-del'), 'old@example.com');
+  assert.equal(delBtn1.textContent, '×');
+  delBtn1.click();
+  assert.equal(removeCalls.length, 0, 'First click must only arm 2-step delete');
+
+  const oldRow2 = h.elements.get('kv-list').children.find(r => r.getAttribute('data-acct-email') === 'old@example.com');
+  const delBtn2 = oldRow2.children[0].children[1].children[0];
+  assert.equal(delBtn2.textContent, '删?');
+  assert.equal(delBtn2.getAttribute('data-confirm'), 'true');
+  delBtn2.click();
+  await h.flush();
+
+  assert.equal(removeCalls.length, 1);
+  assert.equal(removeCalls[0].email, 'old@example.com');
+  assert.equal(h.elements.get('kv-list').children.length, 2, 'Removed historical account must disappear cleanly');
+  assert.equal(h.elements.get('kv-list').children.some(r => r.getAttribute('data-acct-email') === 'old@example.com'), false);
+
+  api.dispose();
+});
+
+test('v3.6.0 P1 regression: direct-fetch routine poll re-verifies GetUserStatus, guards partial failures as stale, and enriches v3.5.2 hot-reload email', async () => {
+  let fakeNow = Date.parse('2026-12-19T14:00:00Z');
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
+
+  // --- Part A: Direct-fetch fallback (no getQuotaStatus IPC) ---
+  const h = harness(session(), FakeDate);
+  const api = h.sandbox.__AGContextMeter;
+  const resetA = new Date(fakeNow + 2 * 3600000).toISOString();
+  const resetB = new Date(fakeNow + 4 * 3600000).toISOString();
+
+  let mockState = {
+    akOk: true,
+    qOk: true,
+    uOk: true,
+    email: 'hnsnwq@gmail.com',
+    tier: { id: 'google-ai-pro', name: 'Google AI Pro' },
+    frac: 0.35,
+    resetTime: resetA
+  };
+  let userStatusCalls = 0;
+
+  h.sandbox.fetch = async url => {
+    if (String(url).includes('GetGeminiApiKeyStatus')) {
+      if (!mockState.akOk) return { ok: false, status: 500, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ active: false, hasSavedKey: false, supported: true }) };
+    }
+    if (String(url).includes('RetrieveUserQuotaSummary')) {
+      if (!mockState.qOk) return { ok: false, status: 503, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          groups: [{
+            displayName: 'Gemini Models',
+            buckets: [{ window: '5h', remainingFraction: mockState.frac, resetTime: mockState.resetTime }]
+          }]
+        })
+      };
+    }
+    if (String(url).includes('GetUserStatus')) {
+      userStatusCalls++;
+      if (!mockState.uOk) return { ok: false, status: 503, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          userStatus: { email: mockState.email, userTier: mockState.tier }
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ generatorMetadata: [] }) };
+  };
+
+  // 1) Initial sync captures Account A (hnsnwq@gmail.com, 35%)
+  await api.syncQuotaStatusForTest(false);
+  await h.flush();
+  assert.equal(userStatusCalls, 1);
+  assert.equal(api.getAccountQuotasForTest().accounts['hnsnwq@gmail.com']?.groups?.[0]?.buckets?.[0]?.remainingFraction, 0.35);
+
+  // 2) Switch to Account B (other@gmail.com, 90%) and run routine poll (force === false) -> MUST re-fetch GetUserStatus and NOT overwrite Account A!
+  mockState = { ...mockState, email: 'other@gmail.com', frac: 0.9, resetTime: resetB };
+  await api.syncQuotaStatusForTest(false);
+  await h.flush();
+  assert.equal(userStatusCalls, 2, 'Routine force=false poll must still verify GetUserStatus');
+  const aqAfterSwitch = api.getAccountQuotasForTest().accounts;
+  assert.equal(aqAfterSwitch['hnsnwq@gmail.com']?.groups?.[0]?.buckets?.[0]?.remainingFraction, 0.35, 'Account A must remain untouched at 35%');
+  assert.equal(aqAfterSwitch['other@gmail.com']?.groups?.[0]?.buckets?.[0]?.remainingFraction, 0.9, 'Account B must be stored at 90%');
+
+  // 3) Partial failure: GetUserStatus returns 503 while RetrieveUserQuotaSummary returns Account C's 10% -> must be marked stale and NOT overwrite Account B!
+  mockState = { ...mockState, uOk: false, frac: 0.1 };
+  await api.syncQuotaStatusForTest(false);
+  await h.flush();
+  assert.equal(api.getAccountQuotasForTest().accounts['other@gmail.com']?.groups?.[0]?.buckets?.[0]?.remainingFraction, 0.9, 'Transient GetUserStatus error must not overwrite Account B with unattributed quota');
+
+  // 4) Partial failure: RetrieveUserQuotaSummary returns 503 while GetUserStatus returns Account C (third@gmail.com) -> must NOT pair Account B's 90% quota with Account C!
+  mockState = { ...mockState, uOk: true, qOk: false, email: 'third@gmail.com' };
+  await api.syncQuotaStatusForTest(false);
+  await h.flush();
+  assert.equal(api.getAccountQuotasForTest().accounts['third@gmail.com'], undefined, 'Failed quota fetch must not persist Account B quota under Account C');
+  assert.equal(h.elements.get('badge-quota').hidden, true, 'Stale Account B quota must not be shown after identity switched to Account C without fresh quota');
+
+  api.dispose();
+
+  // --- Part B: Zero-restart hot-reload from v3.5.2 (teamLedgerSupported: true, accountDomain present, accountEmail & accountQuotas missing) ---
+  const hHot = harness(session(), FakeDate);
+  const apiHot = hHot.sandbox.__AGContextMeter;
+  let hotUserStatusCalls = 0;
+
+  hHot.sandbox.fetch = async url => {
+    if (String(url).includes('GetUserStatus')) {
+      hotUserStatusCalls++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          userStatus: {
+            email: 'admin@sorrelcraft.tech',
+            userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' }
+          }
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ generatorMetadata: [] }) };
+  };
+
+  hHot.sandbox.window.contextMeterAPI = {
+    scan: () => new Promise(() => {}),
+    getQuotaStatus: async () => ({
+      ok: true,
+      teamLedgerSupported: true,
+      json: JSON.stringify({
+        apiKeyStatus: { active: false, hasSavedKey: false, supported: true, savedKeyLength: 0, savedKeySuffix: '', restartMessage: '' },
+        quotaSummary: { groups: [{ displayName: 'Gemini Models', description: 'Your Gemini usage draws from your quota, managed by your administrator.' }] },
+        userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+        accountDomain: 'sorrelcraft.tech'
+      }),
+      runningSlot: { active: false, slotId: '', savedKeyLength: 0, savedKeySuffix: '', displayMask: '' },
+      ledgerStore: { lastActiveMode: 'team:sorrelcraft.tech', slots: { 'team:sorrelcraft.tech': { kind: 'team', ledgerVersion: 3, summaryOnly: true, rawSpentUSD: 60, carbonSpentUSD: 60, neonSpentUSD: 0, otherSpentUSD: 0, weightedSpentUSD: 60, spentUSD: 60, billedTurnCount: 5, slotCreatedAt: fakeNow - 3600000, hidden: false } } },
+      vault: { items: [], selectedVaultId: '', encryptionAvailable: true }
+    }),
+    configureTeamLedger: async () => ({ ok: true })
+  };
+
+  await apiHot.syncQuotaStatusForTest(true);
+  await hHot.flush();
+  assert.equal(hotUserStatusCalls, 1, 'v3.5.2 hot-reload missing accountEmail must enrich via GetUserStatus');
+  assert.equal(hHot.elements.get('panel-quota-pill').textContent, 'admin@sorrelcraft.tech');
+  assert.ok(apiHot.getAccountQuotasForTest().accounts['admin@sorrelcraft.tech'], 'Enriched hot-reload Team account must be remembered immediately');
+  apiHot.dispose();
 });

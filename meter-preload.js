@@ -21,6 +21,8 @@ try {
         scan: (id, force) => ipcRenderer.invoke('context-meter:scan', id, force === true),
         getTokenHistory: force => ipcRenderer.invoke('context-meter:token-history', force === true),
         getQuotaStatus: force => ipcRenderer.invoke('context-meter:quota-status', force === true),
+        listAccountQuotas: () => ipcRenderer.invoke('context-meter:account-quotas', 'list'),
+        removeAccountQuota: payload => ipcRenderer.invoke('context-meter:account-quotas', 'remove', typeof payload === 'string' ? { email: payload } : (payload || {})),
         getApiKeyLedgers: () => ipcRenderer.invoke('context-meter:apikey-ledger', 'get'),
         saveApiKeyLedgers: store => ipcRenderer.invoke('context-meter:apikey-ledger', 'set', store),
         anchorApiKeyLedger: payload => ipcRenderer.invoke('context-meter:apikey-ledger', 'anchor', payload),

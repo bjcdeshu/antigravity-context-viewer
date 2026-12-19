@@ -15,7 +15,16 @@
     normalizeQuotaSummary,
     resolveApiKeySlotId,
     isGeminiApiKeyModel,
+    sanitizeAccountEmail,
+    sanitizeAccountDomain,
+    buildTeamSlotId,
+    isTeamSlotId,
     resolveManagedTeamProfile,
+    migrateLegacyTeamDomainSlot,
+    normalizeAccountQuotaStore,
+    upsertAccountQuotaSnapshot,
+    removeAccountQuotaEntry,
+    evaluateStoredAccountQuota,
     normalizeApiKeyLedgerStore,
     anchorApiKeyLedgerSlot,
     configureTeamLedgerSlot,
@@ -67,7 +76,7 @@
     dailyMap: {}
   };
 
-  const METER_VERSION = '3.5.2';
+  const METER_VERSION = '3.6.0';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
   const QUOTA_RING_RADIUS = RING_RADIUS;
@@ -459,7 +468,9 @@
     }
     #panel{width:450px}
     #panel-tokens{width:730px}
-    #panel-quota{width:356px}
+    #panel-quota{width:372px}
+    #panel-quota-title{flex-shrink:0}
+    #panel-quota-pill{overflow:hidden;text-overflow:ellipsis;min-width:0}
     .ag-panel[hidden]{display:block!important;opacity:0;transform:translateY(-4px);visibility:hidden;pointer-events:none}
 
     /* 面板 3: 订阅配额 / API Key 余额定锚轻量浮层 */
@@ -540,7 +551,7 @@
       transition:background-color .12s ease;
     }
     .kv-link-btn:hover{background:var(--ag-toolbar-bg-hover)}
-    .kv-list{display:flex;flex-direction:column;gap:4px;max-height:152px;overflow-y:auto}
+    .kv-list{display:flex;flex-direction:column;gap:4px;max-height:220px;overflow-y:auto}
     .kv-list:empty{display:none}
     .kv-row{
       display:flex;align-items:center;justify-content:space-between;gap:6px;
@@ -548,6 +559,15 @@
       background:var(--ag-well);border:1px solid transparent;
     }
     .kv-row[data-active="true"]{border-color:var(--ag-border)}
+    .kv-row.kv-row-acct{flex-direction:column;align-items:stretch;gap:4px;padding:7px 9px}
+    .kv-acct-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .kv-acct-id{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
+    .kv-acct-email{font-size:12px;font-weight:600;color:var(--ag-text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .kv-acct-sub{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;font-variant-numeric:tabular-nums;color:var(--ag-text-secondary)}
+    .kv-acct-quota{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+    .kv-acct-quota[data-tone="warn"]{color:var(--ag-warn,#d97706)}
+    .kv-acct-quota[data-tone="danger"]{color:var(--ag-danger,#dc2626)}
+    .kv-divider{height:1px;background:var(--ag-hairline);margin:4px 2px}
     .kv-row-main{display:flex;align-items:center;gap:5px;min-width:0;flex:1;overflow:hidden}
     .kv-row-name{font-size:var(--ag-fs-meta);font-weight:var(--ag-w-medium);color:var(--ag-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .kv-row-mask{font-family:var(--ag-font-mono);font-size:10.5px;color:var(--ag-text-muted);flex-shrink:0}
@@ -1120,7 +1140,7 @@
     </div>
   </section>
 
-  <!-- 弹出式面板 3: 订阅配额 / API Key 余额定锚轻量浮层 (#panel-quota, 356px) -->
+  <!-- 弹出式面板 3: 订阅配额 / API Key 余额定锚轻量浮层 (#panel-quota, 372px) -->
   <section id="panel-quota" class="ag-panel" hidden aria-label="订阅配额与 API Key 余额">
     <div class="panel-header-bar">
       <div class="panel-title">
@@ -1236,7 +1256,7 @@
 
     <div id="quota-channel-sec" class="kv-sec" hidden>
       <div class="kv-hdr">
-        <span class="kv-title">计费通道</span>
+        <span class="kv-title">账号与通道余量</span>
         <button id="kv-toggle-add-btn" class="kv-link-btn" type="button">+ 添加 Key</button>
       </div>
       <div id="kv-list" class="kv-list"></div>
@@ -3034,7 +3054,7 @@
 
       placePanel(el('panel'), 450);
       placePanel(el('panel-tokens'), 730);
-      placePanel(el('panel-quota'), 356);
+      placePanel(el('panel-quota'), 372);
       placePanel(el('overflow-menu'), 220);
       positionColorPickerPopover();
     } catch {}
@@ -4127,10 +4147,54 @@
   // 模块 4.5: 弹药余量槽（订阅 5h/7d 配额 ⇄ 按唯一轮次精准倒扣的 API Key 账本 & 加密通道切换）
   // =========================================================================
   const APIKEY_LEDGER_STORAGE_KEY = 'ag_apikey_ledgers_v3';
+  const ACCOUNT_QUOTA_STORAGE_KEY = 'ag_account_quotas_v1';
   let hasConfirmedTokenHistory = false;
   let apiKeyLedgerStore = typeof normalizeApiKeyLedgerStore === 'function'
     ? normalizeApiKeyLedgerStore(null)
     : { lastActiveMode: '', slots: {} };
+  let accountQuotaStore = typeof normalizeAccountQuotaStore === 'function'
+    ? normalizeAccountQuotaStore(null)
+    : { version: 1, accounts: {} };
+
+  function normalizeEmailSafe(raw) {
+    if (typeof sanitizeAccountEmail === 'function') return sanitizeAccountEmail(raw);
+    const s = String(raw || '').trim().toLowerCase();
+    return s && s.includes('@') && s.length <= 160 && !/\s/.test(s) ? s : '';
+  }
+
+  function normalizeLoadedAccountQuotas(rawObj) {
+    if (typeof normalizeAccountQuotaStore === 'function') {
+      return normalizeAccountQuotaStore(rawObj);
+    }
+    if (!rawObj || typeof rawObj !== 'object') return { version: 1, accounts: {} };
+    return {
+      version: 1,
+      accounts: rawObj.accounts && typeof rawObj.accounts === 'object' ? { ...rawObj.accounts } : {}
+    };
+  }
+
+  function persistLocalFallbackAccountQuotas() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(ACCOUNT_QUOTA_STORAGE_KEY, JSON.stringify(accountQuotaStore));
+      }
+    } catch {}
+  }
+
+  function adoptAuthoritativeAccountQuotas(rawStore) {
+    if (!rawStore || typeof rawStore !== 'object') return;
+    accountQuotaStore = normalizeLoadedAccountQuotas(rawStore);
+    persistLocalFallbackAccountQuotas();
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const rawAq = localStorage.getItem(ACCOUNT_QUOTA_STORAGE_KEY);
+      if (rawAq) {
+        accountQuotaStore = normalizeLoadedAccountQuotas(JSON.parse(rawAq));
+      }
+    }
+  } catch {}
 
   function hasMainProcessLedgerAuthority() {
     return typeof window !== 'undefined' && typeof window.contextMeterAPI?.anchorApiKeyLedger === 'function';
@@ -4213,6 +4277,7 @@
     runningSlot: null,
     quotaSummary: null,
     userTier: null,
+    accountEmail: '',
     accountDomain: '',
     error: ''
   };
@@ -4226,6 +4291,8 @@
     items: [],
     pendingDeleteId: '',
     pendingDeleteTimer: null,
+    pendingAccountDeleteKey: '',
+    pendingAccountDeleteTimer: null,
     statusText: '',
     statusTone: ''
   };
@@ -4237,15 +4304,24 @@
 
   function getActiveTeamProfile() {
     if (typeof resolveManagedTeamProfile !== 'function') return { active: false };
-    return resolveManagedTeamProfile({
+    const tp = resolveManagedTeamProfile({
       apiKeyStatus: getRunningApiKeyStatusForFallback(),
       quotaSummary: quotaHostState.quotaSummary,
       userTier: quotaHostState.userTier || ANTIGRAVITY_TOKEN_DATA.userTier,
+      accountEmail: quotaHostState.accountEmail,
       accountDomain: quotaHostState.accountDomain,
       cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs,
       currentModel: state.latest?.rawModel || state.latest?.model || '',
       nowMs: Date.now()
     });
+    if (tp?.active && tp.email && typeof migrateLegacyTeamDomainSlot === 'function' && !hasMainProcessTeamAuthority()) {
+      const mig = migrateLegacyTeamDomainSlot(apiKeyLedgerStore, tp);
+      if (mig?.mutated) {
+        apiKeyLedgerStore = mig.store;
+        persistLocalFallbackLedgers();
+      }
+    }
+    return tp;
   }
 
   function isManagedTeamActiveNow() {
@@ -4527,7 +4603,8 @@
       turns: [],
       turnsReady: false,
       liveTurns: Array.isArray(liveTurns) ? liveTurns : [],
-      todayKey: todayStr
+      todayKey: todayStr,
+      nowMs: Date.now()
     });
     if (res.mutated) {
       apiKeyLedgerStore = res.store;
@@ -4618,7 +4695,8 @@
         turnsReady: true,
         extraBaselineTurnKeys,
         isActiveSlot: Boolean(quotaHostState.apiKeyStatus?.active),
-        todayKey: todayStr
+        todayKey: todayStr,
+        nowMs: Date.now()
       });
       if (res.mutated) apiKeyLedgerStore = res.store;
     }
@@ -4738,11 +4816,15 @@
       const todayStr = formatLocalYmd(new Date());
       const res = configureTeamLedgerSlot(apiKeyLedgerStore, {
         slotId: tp.slotId,
+        accountEmail: tp.email || '',
+        accountDomain: tp.domain || '',
+        tierName: tp.tierName || '',
         ...patch,
         turns: [],
         turnsReady: true,
         isActiveSlot: true,
         todayKey: todayStr,
+        nowMs: Date.now(),
         cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs
       });
       if (res.mutated) {
@@ -5204,21 +5286,384 @@
     }
   }
 
-  function renderChannelSwitcher() {
+  function shortenTierBadge(tierName) {
+    const raw = String(tierName || '').trim();
+    if (!raw) return '';
+    if (/^google\s+ai\s+/i.test(raw)) return raw.replace(/^google\s+ai\s+/i, '').trim();
+    if (/^gemini\s+teams?\s+standard$/i.test(raw)) return 'Team';
+    if (/^gemini\s+teams?\s+premium$/i.test(raw)) return 'Team Premium';
+    if (/^gemini\s+teams?$/i.test(raw)) return 'Team';
+    return raw;
+  }
+
+  function formatShortSyncTime(tsMs) {
+    const n = Number(tsMs);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n);
+    if (Number.isNaN(d.getTime())) return '';
+    const mo = String(d.getMonth() + 1).padStart(2, '0');
+    const da = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `${mo}/${da} ${hh}:${mm}`;
+  }
+
+  function formatLivePersonalRowSummary(normQuota) {
+    const ag = normQuota?.activeGroup;
+    if (!ag || !Array.isArray(ag.buckets) || ag.buckets.length === 0) {
+      return { kind: 'personal', hasQuota: false, tone: 'normal', summaryText: '暂无配额数据', detailText: '' };
+    }
+    const fmtBucket = (b, lbl) => {
+      const tag = lbl || b.shortLabel || b.windowCode || b.fullLabel || '';
+      const pct = b.remainingPct;
+      if ((pct < 100 || pct <= 20) && b.countdownCompact) {
+        return `${tag ? tag + ' ' : ''}${pct}% (${b.countdownCompact})`;
+      }
+      return `${tag ? tag + ' ' : ''}${pct}%`;
+    };
+    const b5h = ag.buckets.find(b => b.windowCode === '5h');
+    const b7d = ag.buckets.find(b => b.windowCode === '7d');
+    let summaryText = '';
+    if (b5h || b7d) {
+      summaryText = [b5h ? fmtBucket(b5h, '5h') : '', b7d ? fmtBucket(b7d, '7d') : ''].filter(Boolean).join(' · ');
+    } else if (ag.bottleneck) {
+      summaryText = fmtBucket(ag.bottleneck, ag.bottleneck.shortLabel || ag.bottleneck.windowCode);
+    }
+    const detailText = ag.buckets.map(b => {
+      const name = b.fullLabel || b.shortLabel || '配额';
+      return b.resetTimeZh ? `${name} ${b.remainingPct}% · ${b.resetTimeZh} 重置` : `${name} ${b.remainingPct}%`;
+    }).join(' / ');
+    return {
+      kind: 'personal',
+      hasQuota: true,
+      tone: ag.bottleneck?.tone || normQuota.tone || 'normal',
+      summaryText: summaryText || '暂无配额数据',
+      detailText
+    };
+  }
+
+  async function removeStoredAccountByKey(row) {
+    if (!row || vaultState.busy) return;
+    const delKey = row.email || row.teamSlotId || row.rowKey;
+    if (!delKey) return;
+    if (vaultState.pendingAccountDeleteKey !== delKey) {
+      vaultState.pendingAccountDeleteKey = delKey;
+      if (vaultState.pendingAccountDeleteTimer) clearTimeout(vaultState.pendingAccountDeleteTimer);
+      vaultState.pendingAccountDeleteTimer = setTimeout(() => {
+        vaultState.pendingAccountDeleteKey = '';
+        vaultState.pendingAccountDeleteTimer = null;
+        renderChannelSwitcher();
+      }, 3000);
+      renderChannelSwitcher();
+      return;
+    }
+    vaultState.pendingAccountDeleteKey = '';
+    if (vaultState.pendingAccountDeleteTimer) {
+      clearTimeout(vaultState.pendingAccountDeleteTimer);
+      vaultState.pendingAccountDeleteTimer = null;
+    }
+    const payload = {
+      email: row.email || '',
+      teamSlotId: row.teamSlotId || ''
+    };
+    if (typeof window !== 'undefined' && typeof window.contextMeterAPI?.removeAccountQuota === 'function') {
+      vaultState.busy = true;
+      renderChannelSwitcher();
+      try {
+        const res = await window.contextMeterAPI.removeAccountQuota(payload);
+        if (!res?.ok) {
+          setVaultFeedback('kv-status-msg', res?.error || '移除失败', 'danger');
+          return;
+        }
+        if (res.accountQuotas && typeof res.accountQuotas === 'object') {
+          adoptAuthoritativeAccountQuotas(res.accountQuotas);
+        } else if (row.email && typeof removeAccountQuotaEntry === 'function') {
+          const rm = removeAccountQuotaEntry(accountQuotaStore, row.email);
+          if (rm?.mutated) {
+            accountQuotaStore = rm.store;
+            persistLocalFallbackAccountQuotas();
+          }
+        }
+        if (res.ledgerStore && typeof res.ledgerStore === 'object') {
+          adoptAuthoritativeLedgerStore(res.ledgerStore);
+        }
+        setVaultFeedback('kv-status-msg', '已移除该历史账号记录。');
+        renderQuotaCapsuleAndPanel(false);
+      } catch (e) {
+        setVaultFeedback('kv-status-msg', e?.message || '移除失败', 'danger');
+      } finally {
+        vaultState.busy = false;
+        renderChannelSwitcher();
+      }
+      return;
+    }
+
+    let removedRecord = null;
+    if (row.email) {
+      if (typeof removeAccountQuotaEntry === 'function') {
+        const rm = removeAccountQuotaEntry(accountQuotaStore, row.email);
+        if (rm?.mutated) {
+          removedRecord = rm.removedRecord || null;
+          accountQuotaStore = rm.store;
+          persistLocalFallbackAccountQuotas();
+        }
+      } else if (accountQuotaStore?.accounts && Object.prototype.hasOwnProperty.call(accountQuotaStore.accounts, row.email)) {
+        removedRecord = accountQuotaStore.accounts[row.email];
+        delete accountQuotaStore.accounts[row.email];
+        persistLocalFallbackAccountQuotas();
+      }
+    }
+    const activeTeam = getActiveTeamProfile();
+    const isSubActive = !quotaHostState.apiKeyStatus?.active;
+    const isTeamKey = s => typeof isTeamSlotId === 'function' ? isTeamSlotId(s) : String(s || '').startsWith('team:');
+    const candidateSlots = new Set([
+      row.teamSlotId,
+      removedRecord?.teamSlotId,
+      (row.email && typeof buildTeamSlotId === 'function') ? buildTeamSlotId(row.email) : ''
+    ].filter(s => s && isTeamKey(s)));
+    let ledgerMutated = false;
+    for (const tsId of candidateSlots) {
+      if (apiKeyLedgerStore?.slots?.[tsId] && !(isSubActive && activeTeam?.active && activeTeam.slotId === tsId)) {
+        delete apiKeyLedgerStore.slots[tsId];
+        ledgerMutated = true;
+      }
+    }
+    if (ledgerMutated) persistLocalFallbackLedgers();
+    setVaultFeedback('kv-status-msg', '已移除该历史账号记录。');
+    renderQuotaCapsuleAndPanel(false);
+  }
+
+  function buildAccountOverviewRows(nowMs = Date.now(), normQuotaArg = null, teamProfileArg = null) {
+    const ak = quotaHostState.apiKeyStatus || {};
+    const isApiKeyActive = Boolean(ak.active);
+    const hasSavedKey = Boolean(ak.hasSavedKey);
+    const currentModel = state.latest?.rawModel || state.latest?.model || '';
+    const normQuota = normQuotaArg || (!isApiKeyActive && typeof normalizeQuotaSummary === 'function'
+      ? normalizeQuotaSummary(quotaHostState.quotaSummary, {
+          currentModel,
+          cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs,
+          nowMs
+        })
+      : { hasQuota: false, groups: [] });
+    const activeTeam = teamProfileArg || (!isApiKeyActive ? getActiveTeamProfile() : { active: false });
+    const currentEmail = normalizeEmailSafe(quotaHostState.accountEmail);
+    const hasActivePersonal = Boolean(!isApiKeyActive && normQuota?.hasQuota);
+    const hasActiveTeam = Boolean(!isApiKeyActive && activeTeam?.active);
+    const rows = [];
+
+    // 1. Collect remembered accounts from accountQuotaStore
+    const storedList = Object.values(accountQuotaStore?.accounts || {});
+    for (const rec of storedList) {
+      if (!rec || typeof rec !== 'object') continue;
+      const email = normalizeEmailSafe(rec.email);
+      if (!email) continue;
+      rows.push({
+        rowKey: `acct:${email}`,
+        email,
+        domain: rec.domain || email.slice(email.lastIndexOf('@') + 1),
+        displayName: email,
+        kind: rec.kind === 'team' ? 'team' : 'personal',
+        tierId: rec.tierId || '',
+        tierName: rec.tierName || (rec.kind === 'team' ? 'Gemini Team' : ''),
+        teamSlotId: rec.teamSlotId || '',
+        observedAt: Number(rec.observedAt) || 0,
+        groups: Array.isArray(rec.groups) ? rec.groups : [],
+        isFallbackCurrent: false
+      });
+    }
+
+    // 2. Synthesize rows for any team:* slot in apiKeyLedgerStore not already represented
+    const slots = apiKeyLedgerStore?.slots || {};
+    const isTeamKey = k => typeof isTeamSlotId === 'function' ? isTeamSlotId(k) : String(k || '').startsWith('team:');
+    for (const [slotKey, slotVal] of Object.entries(slots)) {
+      if (!isTeamKey(slotKey) || !slotVal || typeof slotVal !== 'object') continue;
+      const alreadyMatched = rows.some(r => {
+        if (r.teamSlotId && r.teamSlotId === slotKey) return true;
+        if (slotVal.accountEmail && r.email && r.email === normalizeEmailSafe(slotVal.accountEmail)) return true;
+        if (r.kind === 'team' && r.domain) {
+          const domSlot = typeof buildTeamSlotId === 'function' ? buildTeamSlotId(r.domain) : `team:${r.domain}`;
+          if (domSlot === slotKey) return true;
+        }
+        return false;
+      });
+      if (alreadyMatched) continue;
+      const suffix = slotKey.replace(/^team:/, '');
+      const synEmail = normalizeEmailSafe(slotVal.accountEmail || suffix);
+      const synDomain = slotVal.accountDomain || (synEmail ? synEmail.slice(synEmail.lastIndexOf('@') + 1) : suffix);
+      rows.push({
+        rowKey: synEmail ? `acct:${synEmail}` : `slot:${slotKey}`,
+        email: synEmail,
+        domain: synDomain,
+        displayName: synEmail || slotVal.accountDomain || suffix,
+        kind: 'team',
+        tierId: '',
+        tierName: slotVal.tierName || 'Gemini Team',
+        teamSlotId: slotKey,
+        observedAt: Number(slotVal.updatedAt || slotVal.cycleResetAt || slotVal.slotCreatedAt) || 0,
+        groups: [],
+        isFallbackCurrent: false
+      });
+    }
+
+    // 3. Ensure currently signed-in host account is represented
+    if (currentEmail) {
+      if (!rows.some(r => r.email === currentEmail)) {
+        if (hasActiveTeam) {
+          rows.push({
+            rowKey: `acct:${currentEmail}`,
+            email: currentEmail,
+            domain: activeTeam.domain || quotaHostState.accountDomain || currentEmail.slice(currentEmail.lastIndexOf('@') + 1),
+            displayName: currentEmail,
+            kind: 'team',
+            tierId: activeTeam.tierId || '',
+            tierName: activeTeam.tierName || 'Gemini Team',
+            teamSlotId: activeTeam.slotId || '',
+            observedAt: nowMs,
+            groups: [],
+            isFallbackCurrent: false
+          });
+        } else {
+          rows.push({
+            rowKey: `acct:${currentEmail}`,
+            email: currentEmail,
+            domain: quotaHostState.accountDomain || currentEmail.slice(currentEmail.lastIndexOf('@') + 1),
+            displayName: currentEmail,
+            kind: 'personal',
+            tierId: quotaHostState.userTier?.id || '',
+            tierName: quotaHostState.userTier?.name || ANTIGRAVITY_TOKEN_DATA.userTier?.name || '',
+            teamSlotId: '',
+            observedAt: nowMs,
+            groups: [],
+            isFallbackCurrent: false
+          });
+        }
+      }
+    } else if (hasActiveTeam) {
+      const matchedTeam = rows.some(r =>
+        r.kind === 'team' && r.teamSlotId && (
+          r.teamSlotId === activeTeam.slotId ||
+          (activeTeam.legacyDomainSlotId && r.teamSlotId === activeTeam.legacyDomainSlotId)
+        )
+      );
+      if (!matchedTeam) {
+        rows.push({
+          rowKey: activeTeam.slotId ? `slot:${activeTeam.slotId}` : 'current:team',
+          email: '',
+          domain: activeTeam.domain || '',
+          displayName: activeTeam.displayDomain || '当前订阅账号',
+          kind: 'team',
+          tierId: activeTeam.tierId || '',
+          tierName: activeTeam.tierName || 'Gemini Team',
+          teamSlotId: activeTeam.slotId || '',
+          observedAt: nowMs,
+          groups: [],
+          isFallbackCurrent: true
+        });
+      }
+    } else if (hasActivePersonal) {
+      rows.push({
+        rowKey: 'current:personal',
+        email: '',
+        domain: quotaHostState.accountDomain || '',
+        displayName: '当前订阅账号',
+        kind: 'personal',
+        tierId: quotaHostState.userTier?.id || '',
+        tierName: quotaHostState.userTier?.name || ANTIGRAVITY_TOKEN_DATA.userTier?.name || '',
+        teamSlotId: '',
+        observedAt: nowMs,
+        groups: [],
+        isFallbackCurrent: true
+      });
+    }
+
+    // 4. Tag host-signed-in & active-channel flags
+    for (const row of rows) {
+      const isHostSignedInAccount = Boolean(
+        (row.email && currentEmail && row.email === currentEmail) ||
+        (!row.email && row.isFallbackCurrent) ||
+        (!currentEmail && !isApiKeyActive && row.kind === 'team' && activeTeam?.active && row.teamSlotId && (
+          row.teamSlotId === activeTeam.slotId ||
+          (activeTeam.legacyDomainSlotId && row.teamSlotId === activeTeam.legacyDomainSlotId)
+        ))
+      );
+      row.isHostSignedInAccount = isHostSignedInAccount;
+      row.isCurrentActiveChannel = Boolean(!isApiKeyActive && isHostSignedInAccount);
+    }
+
+    // Ensure API Key / pending-switch modes always expose a subscription row for switching back
+    if ((isApiKeyActive || hasSavedKey) && !rows.some(r => r.isHostSignedInAccount)) {
+      rows.unshift({
+        rowKey: 'current:sub-fallback',
+        email: '',
+        domain: quotaHostState.accountDomain || '',
+        displayName: '当前订阅账号',
+        kind: 'personal',
+        tierId: quotaHostState.userTier?.id || '',
+        tierName: quotaHostState.userTier?.name || ANTIGRAVITY_TOKEN_DATA.userTier?.name || '',
+        teamSlotId: '',
+        observedAt: nowMs,
+        groups: [],
+        isFallbackCurrent: true,
+        isHostSignedInAccount: true,
+        isCurrentActiveChannel: false
+      });
+    }
+
+    // 5. Sort: active channel / signed-in host account first, then newest observedAt
+    rows.sort((a, b) => {
+      if (a.isCurrentActiveChannel !== b.isCurrentActiveChannel) return a.isCurrentActiveChannel ? -1 : 1;
+      if (a.isHostSignedInAccount !== b.isHostSignedInAccount) return a.isHostSignedInAccount ? -1 : 1;
+      return (Number(b.observedAt) || 0) - (Number(a.observedAt) || 0) || String(a.displayName || '').localeCompare(String(b.displayName || ''));
+    });
+
+    // 6. Evaluate quota summary for each row
+    for (const row of rows) {
+      if (row.isCurrentActiveChannel && row.kind === 'personal' && normQuota?.hasQuota) {
+        row.evalRes = formatLivePersonalRowSummary(normQuota);
+      } else if (typeof evaluateStoredAccountQuota === 'function') {
+        const evalRes = evaluateStoredAccountQuota(row, {
+          nowMs,
+          ledgerStore: apiKeyLedgerStore,
+          currentModel
+        });
+        if (!evalRes.summaryText && row.isFallbackCurrent && isApiKeyActive) {
+          evalRes.summaryText = '切回后恢复账号订阅配额';
+        }
+        row.evalRes = evalRes;
+      } else {
+        row.evalRes = {
+          kind: row.kind,
+          hasQuota: false,
+          tone: 'normal',
+          summaryText: row.isFallbackCurrent && isApiKeyActive ? '切回后恢复账号订阅配额' : '暂无配额数据',
+          detailText: ''
+        };
+      }
+    }
+
+    return rows;
+  }
+
+  function renderChannelSwitcher(normQuotaArg = null, teamProfileArg = null) {
     const sec = el('quota-channel-sec');
     if (!sec) return;
-    const show = canUseChannelSwitcher();
-    sec.hidden = !show;
-    if (!show) return;
 
+    const nowMs = Date.now();
     const ak = quotaHostState.apiKeyStatus || {};
     const isApiKeyActive = Boolean(ak.active);
     const hasSavedKey = Boolean(ak.hasSavedKey);
     const hasRestart = Boolean(ak.restartMessage);
     const items = Array.isArray(vaultState.items) ? vaultState.items : [];
+    const canAddApiKey = canUseChannelSwitcher();
+    const accountRows = buildAccountOverviewRows(nowMs, normQuotaArg, teamProfileArg);
+
+    const show = accountRows.length > 0 || items.length > 0 || isApiKeyActive || hasSavedKey || canAddApiKey;
+    sec.hidden = !show;
+    if (!show) return;
+
     const toggleAddBtn = el('kv-toggle-add-btn');
     if (toggleAddBtn) {
-      toggleAddBtn.hidden = !vaultState.encryptionAvailable || Boolean(vaultState.readError);
+      toggleAddBtn.hidden = !(canAddApiKey && vaultState.encryptionAvailable && !vaultState.readError);
     }
 
     const listEl = el('kv-list');
@@ -5233,51 +5678,114 @@
       ? resolveUniqueVaultMatchId(items, runningAkForMatch, !hasRestart ? vaultState.selectedVaultId : '')
       : { id: '', ambiguous: false };
 
-    const shouldRenderRows = items.length > 0 || isApiKeyActive || hasSavedKey;
-    if (shouldRenderRows) {
-      const subRow = document.createElement('div');
-      subRow.className = 'kv-row';
-      subRow.setAttribute('data-active', String(!isApiKeyActive));
-      const subMain = document.createElement('div');
-      subMain.className = 'kv-row-main';
-      const subName = document.createElement('span');
-      subName.className = 'kv-row-name';
-      subName.textContent = '账号订阅';
-      subMain.appendChild(subName);
-      const tierName = quotaHostState.userTier?.name || ANTIGRAVITY_TOKEN_DATA.userTier?.name || '';
-      if (tierName) {
-        const subMask = document.createElement('span');
-        subMask.className = 'kv-row-mask';
-        subMask.textContent = tierName;
-        subMain.appendChild(subMask);
-      }
-      const subOps = document.createElement('div');
-      subOps.className = 'kv-row-ops';
-      if (!isApiKeyActive && !hasSavedKey) {
-        const tag = document.createElement('span');
-        tag.className = 'kv-tag';
-        tag.setAttribute('data-tone', 'accent');
-        tag.textContent = '当前使用';
-        subOps.appendChild(tag);
-      } else if (isApiKeyActive && !hasSavedKey) {
-        const tag = document.createElement('span');
-        tag.className = 'kv-tag';
-        tag.setAttribute('data-tone', 'warn');
-        tag.textContent = '待重启';
-        subOps.appendChild(tag);
-      } else {
-        const btn = document.createElement('button');
-        btn.className = 'kv-mini-btn';
-        btn.type = 'button';
-        btn.disabled = vaultState.busy;
-        btn.textContent = '切回订阅';
-        btn.addEventListener('click', () => { void switchChannelToSubscription(); });
-        subOps.appendChild(btn);
-      }
-      subRow.appendChild(subMain);
-      subRow.appendChild(subOps);
-      listEl.appendChild(subRow);
+    const canSwitchSub = canAddApiKey && typeof window !== 'undefined' && typeof window.contextMeterAPI?.switchToSubscription === 'function';
 
+    for (const row of accountRows) {
+      const acctRow = document.createElement('div');
+      acctRow.className = 'kv-row kv-row-acct';
+      acctRow.setAttribute('data-active', String(Boolean(row.isCurrentActiveChannel)));
+      if (row.email) acctRow.setAttribute('data-acct-email', row.email);
+      if (row.teamSlotId) acctRow.setAttribute('data-team-slot', row.teamSlotId);
+
+      const topLine = document.createElement('div');
+      topLine.className = 'kv-acct-top';
+
+      const idWrap = document.createElement('div');
+      idWrap.className = 'kv-acct-id';
+
+      const emailEl = document.createElement('span');
+      emailEl.className = 'kv-acct-email';
+      emailEl.textContent = row.email || row.displayName || '当前订阅账号';
+      idWrap.appendChild(emailEl);
+
+      if (row.tierName) {
+        const tierEl = document.createElement('span');
+        tierEl.className = 'kv-row-mask';
+        tierEl.textContent = shortenTierBadge(row.tierName);
+        idWrap.appendChild(tierEl);
+      }
+
+      const ops = document.createElement('div');
+      ops.className = 'kv-row-ops';
+      if (!isApiKeyActive && row.isHostSignedInAccount) {
+        if (hasSavedKey && canSwitchSub) {
+          const btn = document.createElement('button');
+          btn.className = 'kv-mini-btn';
+          btn.type = 'button';
+          btn.disabled = vaultState.busy;
+          btn.textContent = '切回订阅';
+          btn.addEventListener('click', () => { void switchChannelToSubscription(); });
+          ops.appendChild(btn);
+        } else {
+          const tag = document.createElement('span');
+          tag.className = 'kv-tag';
+          tag.setAttribute('data-tone', 'accent');
+          tag.textContent = '当前使用';
+          ops.appendChild(tag);
+        }
+      } else if (isApiKeyActive && row.isHostSignedInAccount) {
+        if (!hasSavedKey) {
+          const tag = document.createElement('span');
+          tag.className = 'kv-tag';
+          tag.setAttribute('data-tone', 'warn');
+          tag.textContent = '待重启';
+          ops.appendChild(tag);
+        } else if (canSwitchSub) {
+          const btn = document.createElement('button');
+          btn.className = 'kv-mini-btn';
+          btn.type = 'button';
+          btn.disabled = vaultState.busy;
+          btn.textContent = '切回订阅';
+          btn.addEventListener('click', () => { void switchChannelToSubscription(); });
+          ops.appendChild(btn);
+        }
+      } else {
+        const delKey = row.email || row.teamSlotId || row.rowKey;
+        const delBtn = document.createElement('button');
+        delBtn.className = 'kv-del-btn';
+        delBtn.type = 'button';
+        delBtn.disabled = vaultState.busy;
+        delBtn.setAttribute('data-acct-del', delKey);
+        const isConfirm = vaultState.pendingAccountDeleteKey === delKey;
+        if (isConfirm) delBtn.setAttribute('data-confirm', 'true');
+        delBtn.title = isConfirm ? '再次点击确认移除此历史账号记录' : '移除此历史账号记录';
+        delBtn.textContent = isConfirm ? '删?' : '×';
+        delBtn.addEventListener('click', () => { void removeStoredAccountByKey(row); });
+        ops.appendChild(delBtn);
+      }
+
+      topLine.appendChild(idWrap);
+      topLine.appendChild(ops);
+      acctRow.appendChild(topLine);
+
+      const subLine = document.createElement('div');
+      subLine.className = 'kv-acct-sub';
+      const quotaEl = document.createElement('span');
+      quotaEl.className = 'kv-acct-quota';
+      quotaEl.setAttribute('data-tone', row.evalRes?.tone || 'normal');
+      quotaEl.textContent = row.evalRes?.summaryText || '暂无配额数据';
+      subLine.appendChild(quotaEl);
+      acctRow.appendChild(subLine);
+
+      const tipParts = [];
+      if (row.evalRes?.detailText) tipParts.push(row.evalRes.detailText);
+      if (!row.isCurrentActiveChannel && row.kind === 'personal' && row.observedAt) {
+        const syncStr = formatShortSyncTime(row.observedAt);
+        if (syncStr) tipParts.push(`上次同步 ${syncStr}`);
+      }
+      if (tipParts.length > 0) acctRow.title = tipParts.join(' · ');
+
+      listEl.appendChild(acctRow);
+    }
+
+    const hasApiKeyRows = items.length > 0 || (hasSavedKey && !savedMatch.id);
+    if (hasApiKeyRows && accountRows.length > 0) {
+      const divEl = document.createElement('div');
+      divEl.className = 'kv-divider';
+      listEl.appendChild(divEl);
+    }
+
+    if (hasApiKeyRows) {
       for (const item of items) {
         const isMatchedRunning = Boolean(isApiKeyActive && runningMatch.id && runningMatch.id === item.id);
         const isMatchedSaved = Boolean(hasSavedKey && savedMatch.id && savedMatch.id === item.id);
@@ -5383,7 +5891,7 @@
 
     if (vaultState.readError) {
       setVaultFeedback('kv-status-msg', vaultState.readError, 'danger');
-    } else if (!vaultState.encryptionAvailable && vaultState.loaded) {
+    } else if (canAddApiKey && !vaultState.encryptionAvailable && vaultState.loaded) {
       setVaultFeedback('kv-status-msg', '当前环境不支持受保护的系统级加密存储，已禁用本地 Key 托管。');
     }
   }
@@ -5485,6 +5993,7 @@
       if (pTitle) pTitle.textContent = 'API Key 余额与预警';
       if (pPill) {
         pPill.textContent = slot.displayMask;
+        pPill.title = slot.displayMask;
         pPill.hidden = false;
       }
       if (pRefresh) pRefresh.hidden = true;
@@ -5517,7 +6026,7 @@
         calibMeta.textContent = `当前激活 ${slot.displayMask} · 填入余额或预算上限后按唯一轮次仅计 Gemini 实付价倒扣；也可「顶栏隐藏」。`;
       }
       renderPendingRestartBanner();
-      renderChannelSwitcher();
+      renderChannelSwitcher(null, null);
       return;
     }
 
@@ -5626,8 +6135,10 @@
 
         if (pTitle) pTitle.textContent = '订阅配额水位';
         if (pPill) {
-          pPill.textContent = teamProfile.displayDomain;
-          pPill.hidden = false;
+          const teamPillLabel = teamProfile.email || quotaHostState.accountEmail || teamProfile.displayDomain || '';
+          pPill.textContent = teamPillLabel;
+          pPill.title = teamPillLabel;
+          pPill.hidden = !teamPillLabel;
         }
         if (pRefresh) {
           pRefresh.hidden = false;
@@ -5694,7 +6205,7 @@
         }
         if (tmMeta) {
           if (hotPending) {
-            tmMeta.textContent = '已升级至 v3.5.2，完整重启一次客户端后自动开启团队配额池独立记账。';
+            tmMeta.textContent = '已升级至 v3.6.0，完整重启一次客户端后自动开启团队配额池独立记账。';
           } else if (teamProfile.identityPending) {
             tmMeta.textContent = '正在向宿主同步组织域名以绑定独立账本…';
           } else {
@@ -5728,15 +6239,17 @@
         el('tm-weight-3')?.setAttribute('data-active', String(evalTeam.carbonWeight === 3));
 
         renderPendingRestartBanner();
-        renderChannelSwitcher();
+        renderChannelSwitcher(normQuota, teamProfile);
         return;
       }
 
-      const canShowChannelEntry = canUseChannelSwitcher() && (
+      const hasRememberedAccounts = Object.keys(accountQuotaStore?.accounts || {}).length > 0 ||
+        Object.keys(apiKeyLedgerStore?.slots || {}).some(k => typeof isTeamSlotId === 'function' ? isTeamSlotId(k) : String(k).startsWith('team:'));
+      const canShowChannelEntry = hasRememberedAccounts || (canUseChannelSwitcher() && (
         vaultState.encryptionAvailable ||
         vaultState.items.length > 0 ||
         Boolean(quotaHostState.apiKeyStatus?.restartMessage)
-      );
+      ));
       badgeQuota.hidden = true;
       if (overQuotaBtn) overQuotaBtn.hidden = true;
       if (panelOpenQuotaBtn) {
@@ -5745,7 +6258,12 @@
       }
       if (!el('panel-quota')?.hidden) {
         if (pTitle) pTitle.textContent = '订阅配额水位';
-        if (pPill) pPill.hidden = true;
+        if (pPill) {
+          const subEmptyPill = quotaHostState.accountEmail || quotaHostState.userTier?.name || '';
+          pPill.textContent = subEmptyPill;
+          pPill.title = subEmptyPill;
+          pPill.hidden = !subEmptyPill;
+        }
         if (pRefresh) pRefresh.hidden = false;
         if (viewSub) viewSub.hidden = false;
         if (viewTeam) viewTeam.hidden = true;
@@ -5760,7 +6278,7 @@
         }
       }
       renderPendingRestartBanner();
-      renderChannelSwitcher();
+      renderChannelSwitcher(normQuota, null);
       return;
     }
 
@@ -5804,10 +6322,14 @@
 
     if (pTitle) pTitle.textContent = '订阅配额水位';
     if (pPill) {
-      if (tierName) {
-        pPill.textContent = tierName;
+      const subPillLabel = quotaHostState.accountEmail || tierName || '';
+      if (subPillLabel) {
+        pPill.textContent = subPillLabel;
+        pPill.title = subPillLabel;
         pPill.hidden = false;
       } else {
+        pPill.textContent = '';
+        pPill.title = '';
         pPill.hidden = true;
       }
     }
@@ -5877,7 +6399,7 @@
       }
     }
     renderPendingRestartBanner();
-    renderChannelSwitcher();
+    renderChannelSwitcher(normQuota, null);
   }
 
   function applyQuotaStatusPayload(payload) {
@@ -5886,6 +6408,9 @@
     quotaHostState.lastSyncAt = Date.now();
     if (payload.ledgerStore && typeof payload.ledgerStore === 'object') {
       adoptAuthoritativeLedgerStore(payload.ledgerStore);
+    }
+    if (payload.accountQuotas && typeof payload.accountQuotas === 'object') {
+      adoptAuthoritativeAccountQuotas(payload.accountQuotas);
     }
     if (payload.vault && typeof payload.vault === 'object') {
       applyVaultStateSnapshot(payload.vault);
@@ -5910,18 +6435,61 @@
         }
       }
     }
-    if ('quotaSummary' in payload && (!payload.stale || payload.quotaSummary != null)) {
-      quotaHostState.quotaSummary = payload.quotaSummary;
-    }
+    const prevEmail = quotaHostState.accountEmail;
+    const prevDomain = quotaHostState.accountDomain;
+    const prevTierId = quotaHostState.userTier?.id || '';
     if ('userTier' in payload && (!payload.stale || payload.userTier != null)) {
       quotaHostState.userTier = payload.userTier || null;
       ANTIGRAVITY_TOKEN_DATA.userTier = payload.userTier || null;
     }
+    if ('accountEmail' in payload && (!payload.stale || Boolean(payload.accountEmail))) {
+      quotaHostState.accountEmail = normalizeEmailSafe(payload.accountEmail);
+    }
     if ('accountDomain' in payload && (!payload.stale || Boolean(payload.accountDomain))) {
       quotaHostState.accountDomain = typeof payload.accountDomain === 'string' ? payload.accountDomain : '';
+    } else if ('accountEmail' in payload && quotaHostState.accountEmail && !payload.stale) {
+      const at = quotaHostState.accountEmail.lastIndexOf('@');
+      quotaHostState.accountDomain = at >= 0 ? quotaHostState.accountEmail.slice(at + 1) : '';
+    }
+    const identityChanged = Boolean(
+      (quotaHostState.accountEmail && prevEmail && quotaHostState.accountEmail !== prevEmail) ||
+      (quotaHostState.accountDomain && prevDomain && quotaHostState.accountDomain !== prevDomain) ||
+      ((quotaHostState.userTier?.id || '') && prevTierId && (quotaHostState.userTier?.id || '') !== prevTierId)
+    );
+    if ('quotaSummary' in payload && (!payload.stale || payload.quotaSummary != null || identityChanged)) {
+      quotaHostState.quotaSummary = payload.quotaSummary;
     }
     if (Array.isArray(payload.cascadeModelConfigs) && payload.cascadeModelConfigs.length > 0) {
       ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs = payload.cascadeModelConfigs;
+    } else if (identityChanged && Array.isArray(ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs) && ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs.length > 0) {
+      ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs = ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs.map(cfg => {
+        if (!cfg || typeof cfg !== 'object' || !('quotaInfo' in cfg)) return cfg;
+        const { quotaInfo, ...rest } = cfg;
+        return rest;
+      });
+    }
+    if (
+      !payload.stale &&
+      !quotaHostState.apiKeyStatus?.active &&
+      !quotaHostState.apiKeyStatus?.statusUnknown &&
+      quotaHostState.accountEmail &&
+      typeof upsertAccountQuotaSnapshot === 'function'
+    ) {
+      const up = upsertAccountQuotaSnapshot(accountQuotaStore, {
+        accountEmail: quotaHostState.accountEmail,
+        accountDomain: quotaHostState.accountDomain,
+        userTier: quotaHostState.userTier || ANTIGRAVITY_TOKEN_DATA.userTier,
+        quotaSummary: quotaHostState.quotaSummary,
+        teamProfile: getActiveTeamProfile(),
+        apiKeyStatus: getRunningApiKeyStatusForFallback(),
+        cascadeModelConfigs: ANTIGRAVITY_TOKEN_DATA.cascadeModelConfigs,
+        stale: false,
+        nowMs: Date.now()
+      });
+      if (up?.mutated) {
+        accountQuotaStore = up.store;
+        persistLocalFallbackAccountQuotas();
+      }
     }
     reconcileActiveApiKeySpend();
     renderQuotaCapsuleAndPanel(true);
@@ -5941,6 +6509,9 @@
         if (res?.ledgerStore && typeof res.ledgerStore === 'object') {
           adoptAuthoritativeLedgerStore(res.ledgerStore);
         }
+        if (res?.accountQuotas && typeof res.accountQuotas === 'object') {
+          adoptAuthoritativeAccountQuotas(res.accountQuotas);
+        }
         if (res?.vault && typeof res.vault === 'object') {
           applyVaultStateSnapshot(res.vault);
         }
@@ -5950,11 +6521,12 @@
         if (res?.ok) {
           const data = typeof res.json === 'string' ? JSON.parse(res.json) : res.data;
           if (data) {
-            const maybeManagedHotReload = res?.teamLedgerSupported !== true &&
-              !data.accountDomain &&
-              !quotaHostState.accountDomain &&
-              /\b(?:teams?|enterprise|workspace|business)\b|ws-gemini-teams/i.test(String(data.userTier?.id || data.userTier?.name || ''));
-            if (maybeManagedHotReload) {
+            const needsHotReloadEmailEnrich = !data.stale &&
+              !data.apiKeyStatus?.active &&
+              !data.apiKeyStatus?.statusUnknown &&
+              !data.accountEmail &&
+              res?.accountQuotas === undefined;
+            if (needsHotReloadEmailEnrich) {
               try {
                 const csrf = window.__APP_CONFIG__?.csrfToken || '';
                 if (csrf && typeof fetch === 'function') {
@@ -5969,9 +6541,16 @@
                   });
                   if (usResp.ok) {
                     const usJson = await usResp.json();
-                    const rawEmail = String(usJson?.userStatus?.email || '').trim().toLowerCase();
-                    const at = rawEmail.lastIndexOf('@');
-                    if (at >= 0) data.accountDomain = rawEmail.slice(at + 1);
+                    const normEmail = normalizeEmailSafe(usJson?.userStatus?.email);
+                    if (normEmail) {
+                      data.accountEmail = normEmail;
+                      const at = normEmail.lastIndexOf('@');
+                      if (at >= 0) data.accountDomain = normEmail.slice(at + 1);
+                    } else {
+                      const rawEmail = String(usJson?.userStatus?.email || '').trim().toLowerCase();
+                      const at = rawEmail.lastIndexOf('@');
+                      if (at >= 0) data.accountDomain = rawEmail.slice(at + 1);
+                    }
                   }
                 }
               } catch {}
@@ -5989,6 +6568,7 @@
           'Connect-Protocol-Version': '1',
           'x-codeium-csrf-token': csrf
         };
+        let degraded = false;
         let apiKeyStatus = { active: false, hasSavedKey: false, supported: false, savedKeyLength: 0, savedKeySuffix: '', errorMessage: '', restartMessage: '' };
         try {
           const akResp = await fetch('/exa.language_server_pb.LanguageServerService/GetGeminiApiKeyStatus', {
@@ -6009,42 +6589,96 @@
                 restartMessage: typeof akJson.restartMessage === 'string' ? akJson.restartMessage : ''
               };
             }
+          } else if (akResp.status !== 404) {
+            degraded = true;
+            apiKeyStatus.statusUnknown = true;
           }
-        } catch {}
+        } catch {
+          degraded = true;
+          apiKeyStatus.statusUnknown = true;
+        }
         let quotaSummary = quotaHostState.quotaSummary;
         let userTier = quotaHostState.userTier;
+        let accountEmail = quotaHostState.accountEmail;
         let accountDomain = quotaHostState.accountDomain;
-        if (!apiKeyStatus.active) {
-          const qResp = await fetch('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ forceRefresh: Boolean(force) })
-          });
-          if (qResp.ok) {
-            const qJson = await qResp.json();
-            quotaSummary = qJson?.response || qJson || null;
+        if (!apiKeyStatus.active && !apiKeyStatus.statusUnknown) {
+          let freshQuota = null;
+          let hasFreshQuota = false;
+          let freshUserTier = null;
+          let freshEmail = '';
+          let freshDomain = '';
+          let hasFreshMeta = false;
+          try {
+            const qResp = await fetch('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ forceRefresh: Boolean(force) })
+            });
+            if (qResp.ok) {
+              const qJson = await qResp.json();
+              freshQuota = qJson?.response || qJson || null;
+              hasFreshQuota = true;
+            } else if (qResp.status === 404) {
+              freshQuota = null;
+              hasFreshQuota = true;
+            } else {
+              degraded = true;
+            }
+          } catch {
+            degraded = true;
           }
-          if (!userTier || !accountDomain || force) {
-            try {
-              const uResp = await fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
-                method: 'POST',
-                headers,
-                body: '{}'
-              });
-              if (uResp.ok) {
-                const uJson = await uResp.json();
-                const us = uJson?.userStatus;
-                if (us?.userTier) {
-                  userTier = { id: us.userTier.id || '', name: us.userTier.name || '' };
-                }
+          try {
+            const uResp = await fetch('/exa.language_server_pb.LanguageServerService/GetUserStatus', {
+              method: 'POST',
+              headers,
+              body: '{}'
+            });
+            if (uResp.ok) {
+              const uJson = await uResp.json();
+              const us = uJson?.userStatus;
+              if (us?.userTier) {
+                freshUserTier = { id: us.userTier.id || '', name: us.userTier.name || '' };
+              }
+              const normEmail = normalizeEmailSafe(us?.email);
+              if (normEmail) {
+                freshEmail = normEmail;
+                const at = normEmail.lastIndexOf('@');
+                if (at >= 0) freshDomain = normEmail.slice(at + 1);
+              } else {
                 const rawEmail = String(us?.email || '').trim().toLowerCase();
                 const at = rawEmail.lastIndexOf('@');
-                if (at >= 0) accountDomain = rawEmail.slice(at + 1);
+                if (at >= 0) freshDomain = rawEmail.slice(at + 1);
               }
-            } catch {}
+              hasFreshMeta = true;
+            } else if (uResp.status === 404) {
+              hasFreshMeta = true;
+            } else {
+              degraded = true;
+            }
+          } catch {
+            degraded = true;
+          }
+          const prevEmail = normalizeEmailSafe(quotaHostState.accountEmail);
+          const emailChanged = Boolean(hasFreshMeta && freshEmail !== prevEmail);
+          if (hasFreshMeta) {
+            userTier = freshUserTier;
+            accountEmail = freshEmail;
+            accountDomain = freshDomain;
+          }
+          if (hasFreshQuota && hasFreshMeta) {
+            quotaSummary = freshQuota;
+          } else if (hasFreshMeta && emailChanged) {
+            quotaSummary = null;
           }
         }
-        applyQuotaStatusPayload({ apiKeyStatus, quotaSummary, userTier, accountDomain });
+        applyQuotaStatusPayload({
+          apiKeyStatus,
+          quotaSummary,
+          userTier,
+          accountEmail,
+          accountDomain,
+          stale: degraded
+        });
         quotaHostState.error = '';
       }
     } catch (e) {
@@ -7796,6 +8430,7 @@
 
   let lastHistorySync = 0;
   let lastQuotaSync = 0;
+  let lastQuotaClockRenderAt = 0;
   function tick() {
     const id = route();
     if (id !== state.route) {
@@ -7844,6 +8479,10 @@
     ) {
       lastQuotaSync = Date.now();
       void syncQuotaStatus(false);
+    }
+    if (!document.hidden && !el('panel-quota')?.hidden && Date.now() - lastQuotaClockRenderAt >= 15000) {
+      lastQuotaClockRenderAt = Date.now();
+      renderQuotaCapsuleAndPanel(false);
     }
   }
 
@@ -7903,6 +8542,8 @@
     clearApiKeyAnchorForTest: () => clearActiveApiKeyAnchor(),
     setApiKeyHiddenForTest: hidden => setActiveApiKeyHidden(hidden),
     getApiKeyLedgersForTest: () => JSON.parse(JSON.stringify(apiKeyLedgerStore)),
+    getAccountQuotasForTest: () => JSON.parse(JSON.stringify(accountQuotaStore)),
+    renderQuotaForTest: () => renderQuotaCapsuleAndPanel(true),
     syncWcoForTest: () => syncWindowControlsOverlay(),
     getTokenHistorySnapshotForTest: () => JSON.parse(JSON.stringify(ANTIGRAVITY_TOKEN_DATA)),
     getSessionStepsForTest: () => Array.from(state.sessionSteps.entries()).map(([key, v]) => ({ key, ...v })),
@@ -7933,6 +8574,10 @@
       if (vaultState.pendingDeleteTimer) {
         clearTimeout(vaultState.pendingDeleteTimer);
         vaultState.pendingDeleteTimer = null;
+      }
+      if (vaultState.pendingAccountDeleteTimer) {
+        clearTimeout(vaultState.pendingAccountDeleteTimer);
+        vaultState.pendingAccountDeleteTimer = null;
       }
       if (layoutRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(layoutRaf);
       syncHostStackingElevation(false);

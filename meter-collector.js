@@ -18,6 +18,7 @@ try {
   ({ Worker, isMainThread, parentPort, workerData, threadId } = require('worker_threads'));
 } catch {}
 
+const meterCore = require('./meter-core');
 const {
   analyzeSteps,
   summarize,
@@ -32,7 +33,20 @@ const {
   parseProtoTimestampIso,
   shiftLocalYmd,
   calculateTurnCost
-} = require('./meter-core');
+} = meterCore;
+
+const sanitizeAccountEmailFn = typeof meterCore.sanitizeAccountEmail === 'function'
+  ? meterCore.sanitizeAccountEmail
+  : raw => {
+      const s = String(raw || '').trim().toLowerCase();
+      if (!s || s.length > 160 || /\s/.test(s)) return '';
+      const parts = s.split('@');
+      if (parts.length !== 2) return '';
+      const [local, domPart] = parts;
+      if (!local || local.length > 64 || local.startsWith('.') || local.endsWith('.') || !/^[a-z0-9._+-]+$/.test(local)) return '';
+      const dom = sanitizeAccountDomain(domPart);
+      return dom ? `${local}@${dom}` : '';
+    };
 
 const IS_COLLECTOR_WORKER = Boolean(!isMainThread && workerData && workerData.agMeter === 'collector-v1');
 
@@ -451,7 +465,7 @@ async function collectQuotaStatusAsync(origin, options = {}) {
     return cached.payload;
   }
 
-  const hostMeta = await fetchHostUserMeta(origin, force, csrfHint);
+  const hostMeta = await fetchHostUserMeta(origin, true, csrfHint);
   let token = csrfHint || hostMeta?.csrfToken || '';
   if (!token) {
     const authErr = new Error('未取得本机鉴权配置');
@@ -459,14 +473,16 @@ async function collectQuotaStatusAsync(origin, options = {}) {
     throw authErr;
   }
 
+  const hasFreshMeta = Boolean(hostMeta && !hostMeta.staleMeta);
   const sameToken = Boolean(cached && cached.csrfToken && cached.csrfToken === token);
-  const sameIdentity = !hostMeta || (
+  const sameIdentity = hasFreshMeta && (
+    (cached?.payload?.accountEmail || '') === (hostMeta.accountEmail || '') &&
     (cached?.payload?.accountDomain || '') === (hostMeta.accountDomain || '') &&
     (cached?.payload?.userTier?.id || '') === (hostMeta.userTier?.id || '')
   );
   const canReuseSameSessionCache = Boolean(sameToken && sameIdentity);
 
-  let degraded = false;
+  let degraded = !hasFreshMeta;
   let apiKeyStatus = (canReuseSameSessionCache && cached?.payload?.apiKeyStatus)
     ? { ...cached.payload.apiKeyStatus }
     : {
@@ -538,9 +554,12 @@ async function collectQuotaStatusAsync(origin, options = {}) {
     stale: degraded,
     apiKeyStatus,
     quotaSummary,
-    userTier: hostMeta ? hostMeta.userTier : (canReuseSameSessionCache ? (cached?.payload?.userTier || null) : null),
-    accountDomain: hostMeta ? (hostMeta.accountDomain || '') : (canReuseSameSessionCache ? (cached?.payload?.accountDomain || '') : ''),
-    cascadeModelConfigs: (hostMeta?.cascadeModelConfigs?.length ? hostMeta.cascadeModelConfigs : (canReuseSameSessionCache ? cached?.payload?.cascadeModelConfigs : null)) || []
+    userTier: hasFreshMeta ? hostMeta.userTier : null,
+    accountEmail: hasFreshMeta ? (hostMeta.accountEmail || '') : '',
+    accountDomain: hasFreshMeta ? (hostMeta.accountDomain || '') : '',
+    cascadeModelConfigs: (hasFreshMeta && hostMeta.cascadeModelConfigs?.length
+      ? hostMeta.cascadeModelConfigs
+      : (canReuseSameSessionCache ? cached?.payload?.cascadeModelConfigs : null)) || []
   };
   if (!degraded) {
     setBoundedMap(quotaStatusByOrigin, origin, { at: Date.now(), csrfToken: token, payload }, 8);
@@ -715,16 +734,24 @@ async function fetchHostUserMeta(origin, force = false, csrfHint = '') {
     }
     if (!token) return null;
     const sameTokenAsCache = Boolean(cached && cached.csrfToken === token);
-    let userTier = sameTokenAsCache ? (cached?.userTier || null) : null;
-    let accountDomain = sameTokenAsCache ? (cached?.accountDomain || '') : '';
-    let cascadeModelConfigs = sameTokenAsCache ? (cached?.cascadeModelConfigs || []) : [];
+    let userTier = null;
+    let accountEmail = '';
+    let accountDomain = '';
+    let cascadeModelConfigs = [];
     try {
       const statusRes = await request(origin, 'GetUserStatus', {}, token);
       const us = statusRes?.userStatus;
       if (us && typeof us === 'object') {
         userTier = us.userTier ? { id: us.userTier.id || '', name: us.userTier.name || '' } : null;
+        accountEmail = (typeof us.email === 'string' && us.email) ? sanitizeAccountEmailFn(us.email) : '';
         accountDomain = (typeof us.email === 'string' && us.email) ? sanitizeAccountDomain(us.email) : '';
       }
+      const sameCachedMetaIdentity = Boolean(
+        sameTokenAsCache &&
+        (cached?.accountEmail || '') === (accountEmail || '') &&
+        (cached?.accountDomain || '') === (accountDomain || '') &&
+        (cached?.userTier?.id || '') === (userTier?.id || '')
+      );
       const cfgs = us?.cascadeModelConfigData?.clientModelConfigs;
       if (Array.isArray(cfgs) && cfgs.length > 0) {
         cascadeModelConfigs = cfgs.map(c => ({
@@ -734,14 +761,33 @@ async function fetchHostUserMeta(origin, force = false, csrfHint = '') {
           alias: c.modelOrAlias?.alias || '',
           quotaInfo: c.quotaInfo || null
         }));
+      } else {
+        cascadeModelConfigs = sameCachedMetaIdentity ? (cached?.cascadeModelConfigs || []) : [];
       }
     } catch (statusErr) {
       if (statusErr && statusErr.code === 'AUTH' && cleanHint) {
         hostMetaByOrigin.delete(origin);
         throw statusErr;
       }
+      if (statusErr && statusErr.statusCode === 404) {
+        userTier = null;
+        accountEmail = '';
+        accountDomain = '';
+        cascadeModelConfigs = [];
+      } else {
+        return {
+          origin,
+          at: sameTokenAsCache && cached?.at ? cached.at : Date.now(),
+          csrfToken: token,
+          userTier: sameTokenAsCache ? (cached?.userTier || null) : null,
+          accountEmail: sameTokenAsCache ? (cached?.accountEmail || '') : '',
+          accountDomain: sameTokenAsCache ? (cached?.accountDomain || '') : '',
+          cascadeModelConfigs: sameTokenAsCache ? (cached?.cascadeModelConfigs || []) : [],
+          staleMeta: true
+        };
+      }
     }
-    const entry = { origin, at: Date.now(), csrfToken: token, userTier, accountDomain, cascadeModelConfigs };
+    const entry = { origin, at: Date.now(), csrfToken: token, userTier, accountEmail, accountDomain, cascadeModelConfigs };
     setBoundedMap(hostMetaByOrigin, origin, entry, 8);
     return entry;
   } catch (err) {
