@@ -1,3 +1,14 @@
+# Release Notes — v3.5.2
+
+## Antigravity Context & Token Viewer v3.5.2
+
+### Highlights
+1. **补齐 `/compact`（`CHECKPOINT`）上下文压缩步骤全链路计费与模型归因**
+   - 针对宿主 `GetCascadeGeneratorMetadata` 不返回 `CHECKPOINT` 步骤、`transcript.jsonl` 压缩行缺失 `model` 字段的统计盲区，升级增量轨迹索引（`INDEX_PARSER_VERSION = 2`）与归因缓存（`CHECKPOINT_ATTR_REV = 1`），通过 Electron 内置 `node:sqlite` 只读解析会话库 `steps (step_type = 23)` 与 `gen_metadata` 映射还原真实压缩模型（无 `.db` 时自动回退邻近 `PLANNER_RESPONSE` 模型），统一纳入全局热力图日账、会话成本汇总、Team 7 天共享池与 API Key 余额账本。
+   - **历史回填零倒扣与状态严格隔离**：回填与实时上报均携带精确步骤时间戳，锚定或切槽前的历史 `cp:<stepIndex>` 自动归入 `baselineTurnKeys` 绝不误扣既有余额；活动会话压缩步骤独立存储，绝不干扰 `/compact` 后的上下文圆环回落估算与 `tok/s` 速度胶囊。
+
+---
+
 # Release Notes — v3.5.1
 
 ## Antigravity Context & Token Viewer v3.5.1
